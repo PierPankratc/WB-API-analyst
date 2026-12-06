@@ -287,13 +287,19 @@ class SyncService:
                 continue
             if len(seen) > 1:
                 amounts = sorted(seen)
-                plan.desired[cid] = 0
+                applied = 0
+                if self.s.conflict_policy == "min":
+                    applied = max(0, amounts[0])
+                elif self.s.conflict_policy == "max":
+                    applied = min(amounts[-1], self.s.max_amount)
+                plan.desired[cid] = applied
                 plan.issues.append(
                     Issue(
                         "CHRT_CONFLICT",
-                        f"Размер {cid} закрыт несколькими баркодами с разными остатками {amounts} — отправляем 0",
+                        f"Размер {cid} закрыт несколькими баркодами с разными остатками {amounts} — "
+                        f"отправляем {applied} (политика CONFLICT_POLICY={self.s.conflict_policy})",
                         barcode=",".join(skus),
-                        applied=0,
+                        applied=applied,
                     )
                 )
                 continue

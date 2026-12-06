@@ -27,6 +27,7 @@ DEFAULTS: dict[str, str] = {
     "WB_MAX_AMOUNT": "100000",
     "CATALOG_TTL_SECONDS": "3600",
     "WB_ISOLATE_ERRORS": "true",
+    "CONFLICT_POLICY": "zero",
     "RESET_GUARD_RATIO": "0.5",
     "REQUIRE_CONFIRMATION": "true",
     "AUTO_CONFIRM_RESET": "false",
@@ -120,6 +121,11 @@ class Settings:
     reset_guard_ratio: float = 0.5
     require_confirmation: bool = True
     auto_confirm_reset: bool = False
+    # Что делать, когда один размер (chrtId) закрыт несколькими баркодами с разными остатками:
+    #   zero - отправлять 0 (консервативно, не продадим лишнего);
+    #   min  - брать меньший остаток;
+    #   max  - брать больший (рискованно: возможен оверселл).
+    conflict_policy: str = "zero"
 
     # --- HTTP и лимиты ---
     http_timeout: float = 30.0
@@ -180,6 +186,8 @@ class Settings:
             problems.append(f"SYNC_INTERVAL_SECONDS должен быть >= 1 (сейчас {self.sync_interval})")
         if not 0 < self.reset_guard_ratio <= 1:
             problems.append("RESET_GUARD_RATIO должен быть в диапазоне 0..1")
+        if self.conflict_policy not in ("zero", "min", "max"):
+            problems.append(f"CONFLICT_POLICY должен быть zero|min|max (сейчас {self.conflict_policy!r})")
         for url in (self.marketplace_api_url, self.content_api_url, self.common_api_url):
             if not url.startswith("http"):
                 problems.append(f"Некорректный адрес API: {url!r}")
@@ -200,6 +208,7 @@ class Settings:
             "attempts_per_request": self.attempts_per_request,
             "catalog_ttl": self.catalog_ttl,
             "isolate_errors": self.isolate_errors,
+            "conflict_policy": self.conflict_policy,
             "reset_guard_ratio": self.reset_guard_ratio,
             "require_confirmation": self.require_confirmation,
             "marketplace_rps": self.marketplace_rps,
@@ -264,6 +273,7 @@ def load_settings(cli: dict | None = None, env_file: Path | str | None = None) -
         reset_guard_ratio=as_float("RESET_GUARD_RATIO"),
         require_confirmation=as_bool("REQUIRE_CONFIRMATION"),
         auto_confirm_reset=as_bool("AUTO_CONFIRM_RESET"),
+        conflict_policy=as_str("CONFLICT_POLICY").lower() or "zero",
         http_timeout=as_float("WB_HTTP_TIMEOUT"),
         connect_timeout=as_float("WB_CONNECT_TIMEOUT"),
         marketplace_rps=as_float("WB_MARKETPLACE_RPS"),

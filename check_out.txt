@@ -1,0 +1,27 @@
+2026-12-06 16:25:10 INFO    wbstocks | RUNTIME_READY база=C:\Users\user\Desktop\WB API analyst\data\wb_stocks.db логи=C:\Users\user\Desktop\WB API analyst\logs выгрузка=C:\Users\user\Desktop\WB API analyst\data\stocks.csv интервал=60с склад=895977
+1) Склады продавца (GET /api/v3/warehouses):
+   id=780531  Склад Люберцы  офис=126  cargoType=1
+   id=895977  Основной склад  офис=735  cargoType=1
+2) Выбор склада: Склад задан настройкой: Основной склад (id=895977)
+3) Карточки (POST /content/v2/get/cards/list):
+2026-12-06 16:25:12 INFO    wbstocks | CATALOG_REFRESH force=True
+2026-12-06 16:25:18 INFO    wbstocks | CATALOG_LOADED карточек=583 размеров=2906 баркодов=2936
+   карточек=583 размеров=2906 баркодов=2936 за 6450 мс
+4) Выгрузка stocks.csv:
+   {"exists": true, "empty": false, "size": 56122, "rows_total": 3039, "rows_data": 3038, "items": 3035, "coerced": 6, "conflicts": 1, "issues": 9, "issues_by_severity": {"error": 5, "warning": 1, "info": 3}}
+   info: HEADER_SKIPPED  Первая строка похожа на заголовок: 'баркод;остаток'
+   error: INVALID_VALUE 2006833245289 Не числовое значение остатка 'н/д' -> 0
+   warning: FRACTION_FLOORED 2088664070612 Дробный остаток '12,5' округлён вниз до 12
+   info: DUPLICATE_SAME 2078368862590 Дубль строки с тем же остатком '112' (строка 377), схлопнут
+   info: DUPLICATE_SAME 2031473364823 Дубль строки с тем же остатком '101' (строка 349), схлопнут
+   error: EMPTY_VALUE 2079935028340 Пустое значение остатка -> 0
+   error: NEGATIVE 2071229592438 Отрицательный остаток '-3' -> 0
+   error: NEGATIVE 2063442149186 Отрицательный остаток '-1' -> 0
+   error: DUPLICATE_CONFLICT 2098766602031 Баркод повторно встречается с другим остатком: строка 1331 = '64', строка 2106 = '104'. Однозначного значения нет -> отправляем 0
+5) Остатки на складе 895977: прочитано 500 из 500 (только чтение)
+   chrtId=654392401 amount=44 баркод=2074135288891
+   chrtId=530809248 amount=76 баркод=2094251013245
+   chrtId=141350107 amount=240 баркод=2065399392998
+   chrtId=397411185 amount=161 баркод=2045368472357
+   chrtId=869081162 amount=32 баркод=2070879698040
+6) --check ничего не меняет: были только GET складов, POST чтения остатков и POST списка карточек.

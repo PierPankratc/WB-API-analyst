@@ -115,6 +115,24 @@ async def test_multi_sku_size_with_different_amounts_zeroes(settings, store, aud
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("policy,expected", [("zero", 0), ("min", 10), ("max", 20)])
+async def test_conflict_policy_is_configurable(settings, store, audit, policy, expected):
+    """CONFLICT_POLICY=zero|min|max: что слать, когда у одного размера два баркода с разными остатками."""
+    settings.conflict_policy = policy
+    api = ScriptedAPI(cards=[CARDS[3]])
+    api.stocks = {1004: 99}
+    write_csv(settings, [("2000000000004", 10), ("2000000000044", 20)])
+    service = service_for(settings, store, audit, api)
+
+    report = await service.run_pass("test")
+
+    assert sent_map(api) == {1004: expected}
+    conflict = [i for i in report.issues if i["kind"] == "CHRT_CONFLICT"][0]
+    assert conflict["applied"] == expected and policy in conflict["message"]
+
+
+
+@pytest.mark.asyncio
 async def test_retries_until_success(settings, store, audit):
     api = ScriptedAPI(cards=CARDS)
     api.stocks = {1001: 0, 1002: 0, 1003: 0, 1004: 0}

@@ -1,0 +1,13 @@
+2026-12-06 16:26:02 INFO    wbstocks | RUNTIME_READY база=C:\Users\user\Desktop\WB API analyst\data\wb_stocks.db логи=C:\Users\user\Desktop\WB API analyst\logs выгрузка=C:\Users\user\Desktop\WB API analyst\data\stocks.csv интервал=60с склад=895977
+2026-12-06 16:26:02 INFO    wbstocks | PASS_START trigger=once склад_из_настройки=895977 файл=C:\Users\user\Desktop\WB API analyst\data\stocks.csv
+2026-12-06 16:26:06 INFO    wbstocks | SEND_START позиций=949 батчей=1 склад=895977
+2026-12-06 16:26:07 INFO    wbstocks | SEND_DONE обновлено=949 сбоев=0
+2026-12-06 16:26:07 INFO    wbstocks | PASS_OK Склад 895977: обновлено 949, без изменений 1957, не прошло 0; выгрузка 3038 строк, размеров в WB 2906
+==============================================================================
+Проход завершён: ok   длительность: 5124 мс
+  Склад 895977: обновлено 949, без изменений 1957, не прошло 0; выгрузка 3038 строк, размеров в WB 2906
+  склад=895977 режим=delta строк выгрузки=3038 размеров в WB=2906 карточек=583
+  обновлено=949 без изменений=1957 не прошло=0 покрыто выгрузкой=2885 запросов=5 ретраев=0 ответов 429=0
+  Проблемы данных: SKU_NOT_IN_CATALOG×120, CHRT_CONFLICT×30, NOT_IN_EXPORT×21, DUPLICATE_SAME×2, NEGATIVE×2, HEADER_SKIPPED×1, INVALID_VALUE×1, FRACTION_FLOORED×1, EMPTY_VALUE×1, DUPLICATE_CONFLICT×1
+  Подробный лог всех запросов/ответов: logs/wb_http.jsonl
+==============================================================================
