@@ -22,6 +22,9 @@ ALWAYS_INCLUDE = {".env"}
 # Что не кладём никогда, независимо от .gitignore: логи, кэши, архивы, БД состояния.
 EXCLUDE_DIRS = {"logs", "__pycache__", ".pytest_cache", ".ruff_cache", ".venv", "venv", "node_modules"}
 EXCLUDE_SUFFIXES = {".pyc", ".db", ".db-shm", ".db-wal", ".log", ".zip"}
+# Страховка поверх .gitignore: отчёты прогонов не должны попасть в архив никогда,
+# даже если случайно оказались закоммичены (git ignore не трогает уже отслеживаемые файлы).
+EXCLUDE_NAME_SUFFIXES = ("_out.txt", "_result.txt", "_list.txt", "_summary.txt", ".tmp", ".bak", ".swp")
 LIMIT_MB = 20.0
 
 
@@ -30,6 +33,8 @@ def keep(path: Path) -> bool:
     if set(rel.parts) & EXCLUDE_DIRS:
         return False
     if path.suffix in EXCLUDE_SUFFIXES:
+        return False
+    if path.name.endswith(EXCLUDE_NAME_SUFFIXES):
         return False
     return True
 
