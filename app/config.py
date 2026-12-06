@@ -30,7 +30,8 @@ DEFAULTS: dict[str, str] = {
     "CONFLICT_POLICY": "zero",
     "RESET_GUARD_RATIO": "0.5",
     "REQUIRE_CONFIRMATION": "true",
-    "AUTO_CONFIRM_RESET": "false",
+    "AUTO_CONFIRM_RESET": "true",
+    "WB_MAX_REQUESTS_PER_PASS": "300",
     "WB_HTTP_TIMEOUT": "30",
     "WB_CONNECT_TIMEOUT": "10",
     "WB_MARKETPLACE_RPS": "1.5",
@@ -158,7 +159,15 @@ class Settings:
     isolate_errors: bool = True
     reset_guard_ratio: float = 0.5
     require_confirmation: bool = True
-    auto_confirm_reset: bool = False
+    # По ТЗ пункт 5 категоричен: нет файла / пустой файл -> обнулить остатки. По умолчанию
+    # обнуление выполняется СРАЗУ, без остановки. REQUIRE_CONFIRMATION при этом остаётся
+    # включённым и охраняет другой случай — выбор склада, когда их в кабинете несколько.
+    # AUTO_CONFIRM_RESET=false возвращает «спрашивать перед обнулением склада» (см. README §4).
+    auto_confirm_reset: bool = True
+    # Потолок HTTP-запросов к WB за один проход. Лимит метода остатков ~300 запросов в минуту,
+    # поэтому при нештатном массовом отказе проход обязан остановиться на этом пороге и
+    # перенести остальное в очередь повторов, а не долбить API тысячу раз.
+    max_requests_per_pass: int = 300
     # Что делать, когда один размер (chrtId) закрыт несколькими баркодами с разными остатками:
     #   zero - отправлять 0 (консервативно, не продадим лишнего);
     #   min  - брать меньший остаток;
@@ -226,6 +235,8 @@ class Settings:
             problems.append("RESET_GUARD_RATIO должен быть в диапазоне 0..1")
         if self.conflict_policy not in ("zero", "min", "max"):
             problems.append(f"CONFLICT_POLICY должен быть zero|min|max (сейчас {self.conflict_policy!r})")
+        if self.max_requests_per_pass < 1:
+            problems.append("WB_MAX_REQUESTS_PER_PASS должен быть >= 1")
         for url in (self.marketplace_api_url, self.content_api_url, self.common_api_url):
             if not url.startswith("http"):
                 problems.append(f"Некорректный адрес API: {url!r}")
@@ -249,6 +260,8 @@ class Settings:
             "conflict_policy": self.conflict_policy,
             "reset_guard_ratio": self.reset_guard_ratio,
             "require_confirmation": self.require_confirmation,
+            "auto_confirm_reset": self.auto_confirm_reset,
+            "max_requests_per_pass": self.max_requests_per_pass,
             "marketplace_rps": self.marketplace_rps,
             "content_rps": self.content_rps,
             "db_path": str(self.db_path),
@@ -313,6 +326,7 @@ def load_settings(cli: dict | None = None, env_file: Path | str | None = None) -
         require_confirmation=as_bool("REQUIRE_CONFIRMATION"),
         auto_confirm_reset=as_bool("AUTO_CONFIRM_RESET"),
         conflict_policy=as_str("CONFLICT_POLICY").lower() or "zero",
+        max_requests_per_pass=as_int("WB_MAX_REQUESTS_PER_PASS"),
         http_timeout=as_float("WB_HTTP_TIMEOUT"),
         connect_timeout=as_float("WB_CONNECT_TIMEOUT"),
         marketplace_rps=as_float("WB_MARKETPLACE_RPS"),

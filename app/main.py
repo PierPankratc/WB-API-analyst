@@ -59,20 +59,6 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
-def to_settings_args(args: argparse.Namespace) -> dict:
-    return {
-        "warehouse_id": args.warehouse_id,
-        "stocks_csv_path": args.csv,
-        "sync_interval_seconds": args.interval,
-        "web_port": args.port,
-        "web_host": args.host,
-        "wb_token": args.token,
-        "wb_batch_size": args.batch_size,
-        "wb_max_retries": args.retries,
-        "auto_confirm_reset": True if args.confirm_reset else None,
-    }
-
-
 def prepare_settings(args: argparse.Namespace) -> Settings:
     """Переводит флаги командной строки в настройки без побочных эффектов для окружения.
 

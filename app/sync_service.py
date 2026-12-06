@@ -32,6 +32,7 @@ MODE_DELTA = "delta"
 MODE_FULL = "full"
 MODE_RESET = "reset_all"
 MODE_SHRINK = "shrink_guard"
+MODE_SKIP = "skipped"
 
 STATUS_OK = "ok"
 STATUS_PARTIAL = "ok_with_errors"
@@ -145,6 +146,9 @@ class SyncService:
             "next_run_at": "",
             "passes": 0,
         }
+        # Бюджет HTTP-запросов текущего прохода (пересобирается в apply_changes)
+        self._requests_left = 0
+        self._budget_logged = False
 
     # ---------------- склад ----------------
     async def resolve_warehouse(self) -> tuple[int | None, list[dict], str]:
@@ -359,26 +363,61 @@ class SyncService:
         }
 
     # ---------------- чтение текущего состояния WB ----------------
-    async def read_current(self, warehouse_id: int, chrt_ids: list[int]) -> tuple[dict[int, int], Issue | None]:
-        """Читает остатки WB. При отказе — локальный снимок и предупреждение в отчёт."""
+    async def read_current(self, warehouse_id: int, chrt_ids: list[int]) -> tuple[dict[int, int], bool, Issue | None]:
+        """Читает остатки WB.
+
+        Возвращает (остатки, удалось_ли_прочитать, предупреждение). Флаг успеха важен: пустой
+        ответ («на складе нет ни одной записи») — это НЕ отказ. Если путать их между собой,
+        локальный снимок начнёт подменять реальный ноль на складе, и мы перестанем отправлять
+        остатки, которые склад уже потерял.
+        """
         try:
-            return await self.client.get_stocks(warehouse_id, chrt_ids), None
+            return await self.client.get_stocks(warehouse_id, chrt_ids), True, None
         except WBError as exc:
             self.log.error("STOCKS_READ_FAILED %s", exc.short())
-            return {}, Issue(
+            return {}, False, Issue(
                 "STOCKS_READ_FAILED",
                 f"Текущие остатки WB прочитать не удалось ({exc.short()}) — сверяюсь с локальным снимком",
             )
 
 
     # ---------------- отправка батчами ----------------
+    def _mark_budget_exceeded(self, failed: list[dict], batch: list[tuple[int, int, str]]) -> None:
+        """Позиции, до которых не хватило бюджета запросов: повторятся в следующем проходе."""
+        if not self._budget_logged:
+            self.log.error("REQUEST_BUDGET_EXCEEDED бюджет=%d — остаток переносится в следующий проход",
+                           self.s.max_requests_per_pass)
+            self._budget_logged = True
+        for cid, amt, sku in batch:
+            failed.append(
+                {
+                    "chrt_id": int(cid),
+                    "sku": sku,
+                    "amount": int(amt),
+                    "status": None,
+                    "code": "REQUEST_BUDGET_EXCEEDED",
+                    "error": f"Исчерпан бюджет запросов на проход ({self.s.max_requests_per_pass})",
+                    "detail": "",
+                    "request_id": "",
+                    "attempts": 0,
+                }
+            )
+
     async def apply_changes(self, warehouse_id: int, changes: list[tuple[int, int, str]]) -> tuple[list[int], list[dict]]:
         """Отправляет изменения батчами по WB_BATCH_SIZE. Возвращает (успешные chrtId, список сбоев)."""
         ok: list[int] = []
         failed: list[dict] = []
         batches = list(WBClient.chunk(changes, self.s.batch_size))
-        self.log.info("SEND_START позиций=%d батчей=%d склад=%s", len(changes), len(batches), warehouse_id)
+        self._requests_left = self.s.max_requests_per_pass
+        self._budget_logged = False
+        self.log.info(
+            "SEND_START позиций=%d батчей=%d склад=%s бюджет_запросов=%d",
+            len(changes), len(batches), warehouse_id, self.s.max_requests_per_pass,
+        )
         for batch in batches:
+            if self._requests_left <= 0:
+                self._mark_budget_exceeded(failed, batch)
+                continue
             await self._send_batch(warehouse_id, batch, ok, failed)
         self.log.info("SEND_DONE обновлено=%d сбоев=%d", len(ok), len(failed))
         return ok, failed
@@ -391,12 +430,30 @@ class SyncService:
         failed: list[dict],
         depth: int = 0,
     ) -> None:
-        """Один батч: попытка -> при отказе дробление до конкретной позиции (чтобы видеть, на чём ошибка)."""
+        """Один батч: попытка -> при ПОСТОЯННОЙ отказе дробление до конкретной позиции.
+
+        Дробим только когда ошибка постоянная (400/409/422 — WB отверг содержимое): так мы
+        находим виновника и отправляем здоровые позиции. При временном отказе (429, 5xx, сеть)
+        дробление бессмысленно и вредно: лимиты не пройдут ни с какой позиции, а батч из 1000
+        превратится в тысячи запросов. Такой батч целиком уходит в очередь повторов и
+        повторяется в следующем проходе.
+        """
+        if self._requests_left <= 0:
+            self._mark_budget_exceeded(failed, batch)
+            return
+        self._requests_left -= 1
         payload = [{"chrtId": int(cid), "amount": int(amt)} for cid, amt, _ in batch]
         try:
             status, data, headers = await self.client.put_stocks(warehouse_id, payload)
         except WBError as exc:
-            if len(batch) > 1 and self.s.isolate_errors and depth < 12:
+            splittable = (
+                len(batch) > 1
+                and self.s.isolate_errors
+                and not exc.retryable
+                and depth < 12
+                and self._requests_left > 0
+            )
+            if splittable:
                 mid = len(batch) // 2
                 self.log.warning(
                     "BATCH_SPLIT позиций=%d глубина=%d причина=%s", len(batch), depth, exc.short()
@@ -405,8 +462,9 @@ class SyncService:
                 await self._send_batch(warehouse_id, batch[mid:], ok, failed, depth + 1)
                 return
             self.log.error(
-                "STOCK_UPDATE_FAILED попытки=%d HTTP=%s код=%s requestId=%s позиции=%d",
-                exc.attempts, exc.status, exc.code, exc.request_id, len(batch),
+                "%s попытки=%d HTTP=%s код=%s requestId=%s позиции=%d временная=%s",
+                "BATCH_REJECTED" if exc.retryable else "STOCK_UPDATE_FAILED",
+                exc.attempts, exc.status, exc.code, exc.request_id, len(batch), exc.retryable,
             )
             for cid, amt, sku in batch:
                 failed.append(
@@ -415,7 +473,7 @@ class SyncService:
                         "sku": sku,
                         "amount": int(amt),
                         "status": exc.status,
-                        "code": exc.code,
+                        "code": exc.code or ("RATE_LIMITED" if exc.status == 429 else "WB_ERROR"),
                         "error": exc.message,
                         "detail": (exc.body or "")[:800],
                         "request_id": exc.request_id,
@@ -432,7 +490,13 @@ class SyncService:
         good = [row for row in batch if int(row[0]) not in bad]
         subset = [row for row in batch if int(row[0]) in bad]
         ok.extend(int(cid) for cid, _, _ in good)
-        if len(subset) < len(batch) and len(batch) > 1 and self.s.isolate_errors and depth < 12:
+        if (
+            len(subset) < len(batch)
+            and len(batch) > 1
+            and self.s.isolate_errors
+            and depth < 12
+            and self._requests_left > 0
+        ):
             self.log.warning("PARTIAL_BATCH WB отклонил %d из %d — повторяю только отклонённые", len(subset), len(batch))
             await self._send_batch(warehouse_id, subset, ok, failed, depth + 1)
             return
@@ -573,22 +637,48 @@ class SyncService:
         snap = read_csv_file(self.s.stocks_csv_path, self.s.max_amount)
         if not snap.usable:
             self.log.warning(
-                "CSV_UNUSABLE %s — перечитаю через %.1f с",
-                snap.error or "файл пуст",
-                self.s.file_stability_delay,
+                "CSV_UNUSABLE blocked=%s %s — перечитаю через %.1f с",
+                snap.blocked, snap.error or "файл пуст", self.s.file_stability_delay,
             )
             await asyncio.sleep(self.s.file_stability_delay)
             again = read_csv_file(self.s.stocks_csv_path, self.s.max_amount)
-            if again.usable:
-                snap = again
+            if again.usable and not snap.usable:
                 report.issues.append(
                     Issue(
-                        "HEADER_SKIPPED",
+                        "CSV_REREAD_OK",
                         "Первое чтение выгрузки не удалось (файл перезаписывался), второе — нормально",
                     ).as_dict()
                 )
-            else:
-                snap = again
+            snap = again
+
+        # 3а. Файл существует, но читается плохо (его держит складская программа) — это НЕ случай
+        #     «остатков нет». Обнулять склад из-за блокировки нельзя: проход пропускается,
+        #     в WB не уходит ни один запрос, остатки остаются как были, ошибка видна на странице.
+        if snap.blocked and not snap.usable:
+            report.mode = MODE_SKIP
+            report.status = STATUS_ERROR
+            report.message = (
+                f"Файл выгрузки существует, но не читается ({snap.error}). Проход пропущен: "
+                "остатки на WB не менялись. Повторю через минуту."
+            )
+            report.issues.append(
+                Issue("CSV_LOCKED", report.message, line_no=None, raw=str(self.s.stocks_csv_path)).as_dict()
+            )
+            report.counters.update(
+                {
+                    "file_exists": int(snap.exists),
+                    "file_empty": int(snap.empty),
+                    "file_blocked": 1,
+                    "file_size": snap.size,
+                    "csv_rows": 0,
+                    "csv_items": 0,
+                    "planned": 0,
+                    "updated": 0,
+                    "failed": 0,
+                }
+            )
+            self.log.error("PASS_SKIPPED %s", report.message)
+            return
 
         # 4. Режим прохода. «Усыхание» сравниваем с предыдущим проходом, а не с размером каталога:
         #    выгрузка вправе постоянно покрывать только часть ассортимента, но не должна внезапно терять её.
@@ -609,12 +699,22 @@ class SyncService:
                 "covered": covered,
                 "file_exists": int(snap.exists),
                 "file_empty": int(snap.empty),
+                "file_blocked": 0,
                 "file_size": snap.size,
                 "file_sha": snap.sha256[:16],
             }
         )
         plan = self.build_plan(snap, catalog, mode)
         report.issues = [i.as_dict() for i in plan.issues]
+        if mode == MODE_SHRINK:
+            report.issues.append(
+                Issue(
+                    "SHRINK_DETECTED",
+                    f"Покрытие выгрузки упало с {prev_covered} до {covered} размеров "
+                    f"(порог {int(self.s.reset_guard_ratio * 100)}%): непокрытые отправлены в 0. "
+                    "Проверьте, не выгрузила ли складская программа частичный файл.",
+                ).as_dict()
+            )
         await self._finish_pass(report, wh_id, plan, known, covered, prev_covered, mode, snap, force_full)
 
 
@@ -644,13 +744,20 @@ class SyncService:
             self.store.kv_set("reset_confirmed", {"signature": sig, "at": now_iso(), "by": "auto"})
 
         # 6. Дельта: читаем остатки WB и шлём только расхождения
-        current, read_issue = await self.read_current(wh_id, list(plan.desired))
+        current, read_ok, read_issue = await self.read_current(wh_id, list(plan.desired))
         if read_issue:
             report.issues.append(read_issue.as_dict())
             report.counters["stocks_read"] = 0
         else:
             report.counters["stocks_read"] = len(current)
-        baseline = {} if force_full else (current or self.store.load_snapshot())
+        # Пустой склад — это успешное чтение: сверяемся с пустотой, а не с локальным снимком.
+        # Снимок подставляется только когда чтение реально упало.
+        if force_full:
+            baseline: dict[int, int] = {}
+        elif read_ok:
+            baseline = current
+        else:
+            baseline = self.store.load_snapshot()
 
         changes: list[tuple[int, int, str]] = []
         unchanged = 0

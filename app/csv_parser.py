@@ -31,6 +31,10 @@ SEVERITY: dict[str, str] = {
     "SKU_NOT_IN_CATALOG": "error",
     "RESET_ALL": "error",
     "WAREHOUSE_GATE": "error",
+    "CSV_LOCKED": "error",
+    "CSV_REREAD_OK": "info",
+    "SHRINK_DETECTED": "error",
+    "REQUEST_BUDGET_EXCEEDED": "error",
     "FRACTION_FLOORED": "warning",
     "CLAMPED": "warning",
     "SUSPICIOUS_BARCODE": "warning",
@@ -89,6 +93,7 @@ class Snapshot:
     path: str = ""
     exists: bool = False
     empty: bool = True
+    blocked: bool = False
     size: int = 0
     mtime: str = ""
     sha256: str = ""
@@ -113,6 +118,7 @@ class Snapshot:
         return {
             "exists": self.exists,
             "empty": self.empty,
+            "blocked": self.blocked,
             "size": self.size,
             "rows_total": self.rows_total,
             "rows_data": self.rows_data,
@@ -291,14 +297,23 @@ def parse_csv_bytes(data: bytes, path: Path | str = "", max_amount: int = 100000
 
 
 def read_csv_file(path: Path | str, max_amount: int = 100000) -> Snapshot:
-    """Синхронно читает файл и разбирает его. Ошибки ввода превращает в Snapshot, не бросая исключение."""
+    """Синхронно читает файл и разбирает его. Ошибки ввода превращает в Snapshot, не бросая исключение.
+
+    Различает три исхода, потому что они требуют разного решения:
+      * файла нет            -> exists=False, empty=True  -> по ТЗ остатки обнуляются;
+      * файл есть и пуст     -> exists=True, empty=True   -> по ТЗ остатки обнуляются;
+      * файл есть, но не читается (его держит складская программа при перезаписи)
+                             -> exists=True, blocked=True -> обнулять НЕЛЬЗЯ, проход пропускается.
+    """
     p = Path(path)
     try:
         stat = p.stat()
     except FileNotFoundError:
         return Snapshot(path=str(p), exists=False, empty=True, error="Файл выгрузки не найден")
     except OSError as exc:
-        return Snapshot(path=str(p), exists=False, empty=True, error=f"Не удалось прочитать файл: {exc}")
+        return Snapshot(
+            path=str(p), exists=True, empty=True, blocked=True, error=f"Файл выгрузки недоступен для stat: {exc}"
+        )
     try:
         data = p.read_bytes()
     except OSError as exc:
@@ -306,9 +321,10 @@ def read_csv_file(path: Path | str, max_amount: int = 100000) -> Snapshot:
             path=str(p),
             exists=True,
             empty=True,
+            blocked=True,
             size=stat.st_size,
             mtime=datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc).astimezone().isoformat(timespec="seconds"),
-            error=f"Файл недоступен (возможно, блокируется складской программой): {exc}",
+            error=f"Файл существует, но не читается (возможно, блокируется складской программой): {exc}",
         )
     snap = parse_csv_bytes(data, p, max_amount)
     snap.mtime = datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc).astimezone().isoformat(timespec="seconds")

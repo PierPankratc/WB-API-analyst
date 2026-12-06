@@ -108,6 +108,7 @@ class ScriptedAPI:
         self.warehouses = warehouses if warehouses is not None else WAREHOUSES
         self.cards = cards or []
         self.stocks: dict[int, int] = {}
+        self.empty_stock_response = False
         self.put_scripts: list = []
         self.get_stocks_responses: list = []
         self.fail_next_put: int | None = None
@@ -127,6 +128,8 @@ class ScriptedAPI:
                         payload = self.get_stocks_responses.pop(0)
                         if isinstance(payload, int):
                             return httpx.Response(payload, json={"title": "boom"})
+                    if self.empty_stock_response:
+                        return json_response(request, {"stocks": []})
                     ids = body.get("chrtIds", [])
                     return json_response(request, {"stocks": [{"chrtId": c, "amount": self.stocks.get(c, 0)} for c in ids]})
                 if request.method == "PUT":

@@ -8,20 +8,15 @@ logs/
 *.db-wal
 submit.zip
 *.zip
-pytest_out.txt
-smoke_out.txt
-check_out.txt
-once_out.txt
-db_summary.txt
-git_log.txt
-git_status.txt
-ls_files.txt
-audit_view.txt
-archive_out.txt
-zip_list.txt
-extract.txt
+# Временные отчётные файлы моих прогонов: что игнорирует git, то игнорирует и упаковщик архива
 *_out.txt
 *_result.txt
+*_list.txt
+*_summary.txt
+gitlog.txt
+git_log.txt
+git_status.txt
+extract.txt
 
 # Питон-артефакты
 __pycache__/
