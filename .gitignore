@@ -13,10 +13,12 @@ submit.zip
 *_result.txt
 *_list.txt
 *_summary.txt
+*_view.txt
+*_log.txt
+*_status.txt
 gitlog.txt
-git_log.txt
-git_status.txt
 extract.txt
+ACCEPT.txt
 
 # Питон-артефакты
 __pycache__/

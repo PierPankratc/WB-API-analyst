@@ -24,7 +24,10 @@ EXCLUDE_DIRS = {"logs", "__pycache__", ".pytest_cache", ".ruff_cache", ".venv", 
 EXCLUDE_SUFFIXES = {".pyc", ".db", ".db-shm", ".db-wal", ".log", ".zip"}
 # Страховка поверх .gitignore: отчёты прогонов не должны попасть в архив никогда,
 # даже если случайно оказались закоммичены (git ignore не трогает уже отслеживаемые файлы).
-EXCLUDE_NAME_SUFFIXES = ("_out.txt", "_result.txt", "_list.txt", "_summary.txt", ".tmp", ".bak", ".swp")
+EXCLUDE_NAME_SUFFIXES = (
+    "_out.txt", "_result.txt", "_list.txt", "_summary.txt", "_view.txt", "_log.txt",
+    ".tmp", ".bak", ".swp",
+)
 LIMIT_MB = 20.0
 
 
