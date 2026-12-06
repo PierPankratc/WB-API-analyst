@@ -17,6 +17,11 @@ git_log.txt
 git_status.txt
 ls_files.txt
 audit_view.txt
+archive_out.txt
+zip_list.txt
+extract.txt
+*_out.txt
+*_result.txt
 
 # Питон-артефакты
 __pycache__/

@@ -17,8 +17,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 
 EXCLUDE_DIRS = {"logs", "__pycache__", ".pytest_cache", ".ruff_cache", ".venv", "venv", "node_modules"}
-EXCLUDE_FILES = {"submit.zip", "pytest_out.txt", "check_out.txt", "once_out.txt", "git_log.txt", "git_status.txt"}
+EXCLUDE_FILES = {"submit.zip"}
 EXCLUDE_SUFFIXES = {".pyc", ".db", ".db-shm", ".db-wal", ".log", ".zip"}
+# Временные отчётные файлы прогонов (pytest_out.txt, smoke_out.txt, accept_result.txt, ...)
+EXCLUDE_NAME_SUFFIXES = ("_out.txt", "_result.txt", "_list.txt", ".tmp", ".bak", ".swp")
 LIMIT_MB = 20.0
 
 
@@ -31,8 +33,9 @@ def keep(path: Path) -> bool:
         return False
     if path.suffix in EXCLUDE_SUFFIXES:
         return False
-    # служебные временные файлы выгрузок склада в папке обмена не нужны
-    return not path.name.endswith((".tmp", ".bak", ".swp"))
+    if path.name.endswith(EXCLUDE_NAME_SUFFIXES):
+        return False
+    return True
 
 
 def collect() -> list[Path]:
