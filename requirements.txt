@@ -1,0 +1,10 @@
+# Всё ниже уже установлено в системе кандидата (Python 3.14.2).
+# Установка: python -m pip install -r requirements.txt
+fastapi>=0.139
+uvicorn>=0.51
+httpx>=0.28
+python-dotenv>=1.2
+
+# Только для автотестов
+pytest>=9.1
+pytest-asyncio>=1.4

@@ -1,0 +1,155 @@
+"""Общие фикстуры тестов: настройки во временной папке и WB-клиент с подставным транспортом."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import httpx
+import pytest
+
+from app.audit import HttpAudit
+from app.config import Settings
+from app.storage import Store
+from app.sync_service import SyncService
+from app.wb_client import WBClient
+
+
+@pytest.fixture
+def settings(tmp_path: Path) -> Settings:
+    """Настройки в изолированной папке: без сети, с мгновенными ретраями и нулевой паузой файла."""
+    return Settings(
+        token="TEST-TOKEN-0123456789abcdef",
+        warehouse_id=895977,
+        stocks_csv_path=tmp_path / "stocks.csv",
+        file_stability_delay=0.0,
+        sync_interval=60.0,
+        batch_size=1000,
+        max_retries=3,
+        max_amount=100000,
+        catalog_ttl=3600.0,
+        isolate_errors=True,
+        reset_guard_ratio=0.5,
+        require_confirmation=True,
+        auto_confirm_reset=False,
+        http_timeout=5.0,
+        connect_timeout=2.0,
+        marketplace_rps=1000.0,
+        content_rps=1000.0,
+        backoff_base=0.001,
+        backoff_cap=0.002,
+        rate_cooldown=0.001,
+        db_path=tmp_path / "state.db",
+        log_dir=tmp_path / "logs",
+        log_max_bytes=1024 * 1024,
+        log_backup_count=1,
+        log_bodies=True,
+        web_host="127.0.0.1",
+        web_port=8000,
+    )
+
+
+@pytest.fixture
+def store(settings):
+    st = Store(settings.db_path)
+    yield st
+    st.close()
+
+
+@pytest.fixture
+def audit(settings):
+    return HttpAudit(settings.log_dir, settings.log_max_bytes, settings.log_backup_count, True)
+
+
+def make_service(settings: Settings, handler, store: Store, audit: HttpAudit) -> SyncService:
+    """SyncService поверх MockTransport: весь обмен с WB играется локально."""
+    client = WBClient(settings, audit, transport=httpx.MockTransport(handler))
+    import logging
+
+    logger = logging.getLogger("wbstocks.test")
+    logger.addHandler(logging.NullHandler())
+    logger.setLevel(logging.CRITICAL)
+    return SyncService(settings, store, client, audit, logger)
+
+
+# ---------- помощники для сборки ответов стенда ----------
+WAREHOUSES = [
+    {"name": "Склад Люберцы", "officeId": 126, "id": 780531, "cargoType": 1, "isDeleting": False},
+    {"name": "Основной склад", "officeId": 735, "id": 895977, "cargoType": 1, "isDeleting": False},
+]
+
+
+def cards_payload(rows, limit=100):
+    """Строит ответ /content/v2/get/cards/list одной страницей."""
+    cards = []
+    for idx, (nm, chrt, skus) in enumerate(rows):
+        cards.append(
+            {
+                "nmID": nm,
+                "vendorCode": f"ART-{nm}",
+                "sizes": [{"chrtID": chrt, "techSize": "M", "wbSize": "46", "skus": list(skus)}],
+            }
+        )
+    cursor = {"total": len(cards)}
+    if cards:
+        cursor["updatedAt"] = "2026-12-06T00:00:00Z"
+        cursor["nmID"] = cards[-1]["nmID"]
+    return {"cards": cards, "cursor": cursor}
+
+
+def json_response(request: httpx.Request, payload, status: int = 200) -> httpx.Response:
+    return httpx.Response(status, json=payload, headers={"x-ratelimit-remaining": "99"})
+
+
+class ScriptedAPI:
+    """Маршрутизатор ответов стенда: регистрируем (метод, путь) -> обработчик или список ответов."""
+
+    def __init__(self, warehouses=None, cards=None):
+        self.calls: list[dict] = []
+        self.warehouses = warehouses if warehouses is not None else WAREHOUSES
+        self.cards = cards or []
+        self.stocks: dict[int, int] = {}
+        self.put_scripts: list = []
+        self.get_stocks_responses: list = []
+        self.fail_next_put: int | None = None
+
+    def handler(self):
+        def _handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode()) if request.content else {}
+            self.calls.append({"method": request.method, "url": str(request.url), "body": body})
+            path = request.url.path
+            if path == "/api/v3/warehouses":
+                return json_response(request, self.warehouses)
+            if path == "/content/v2/get/cards/list":
+                return json_response(request, cards_payload(self.cards))
+            if path.startswith("/api/v3/stocks/"):
+                if request.method == "POST":
+                    if self.get_stocks_responses:
+                        payload = self.get_stocks_responses.pop(0)
+                        if isinstance(payload, int):
+                            return httpx.Response(payload, json={"title": "boom"})
+                    ids = body.get("chrtIds", [])
+                    return json_response(request, {"stocks": [{"chrtId": c, "amount": self.stocks.get(c, 0)} for c in ids]})
+                if request.method == "PUT":
+                    if self.put_scripts:
+                        outcome = self.put_scripts.pop(0)
+                        if callable(outcome):
+                            return outcome(request, body)
+                        if isinstance(outcome, int):
+                            return httpx.Response(outcome, json={"title": "error", "code": "Scripted"})
+                        for item in body.get("stocks", []):
+                            self.stocks[int(item["chrtId"])] = int(item["amount"])
+                        return json_response(request, outcome)
+                    for item in body.get("stocks", []):
+                        self.stocks[int(item["chrtId"])] = int(item["amount"])
+                    return json_response(request, {})
+            return httpx.Response(404, json={"title": "not found", "path": path})
+
+        return _handler
+
+    def sent_stocks(self) -> list[dict]:
+        """Все позиции, реально отправленные на склад через PUT, одним списком."""
+        out = []
+        for call in self.calls:
+            if call["method"] == "PUT" and "/api/v3/stocks/" in call["url"]:
+                out.extend(call["body"].get("stocks", []))
+        return out

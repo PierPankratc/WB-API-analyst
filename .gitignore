@@ -1,0 +1,24 @@
+# Секреты и локальные настройки (токен!)
+.env
+
+# Логи, БД состояния, архивы — не должны попадать в git и в сдаваемый архив
+logs/
+*.db
+*.db-shm
+*.db-wal
+submit.zip
+*.zip
+pytest_out.txt
+.pytest_out.txt
+
+# Питон-артефакты
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.venv/
+venv/
+
+# Системный мусор ОС
+Thumbs.db
+desktop.ini
