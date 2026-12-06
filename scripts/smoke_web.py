@@ -27,6 +27,11 @@ def get(url: str) -> tuple[int, str]:
 
 
 def main() -> int:
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[union-attr]
+        except (AttributeError, OSError):  # pragma: no cover
+            pass
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=8017)
     parser.add_argument("--wait", type=float, default=60.0, help="сколько секунд ждать первый проход")
@@ -63,8 +68,14 @@ def main() -> int:
                 print(child_log.read_text(encoding="utf-8", errors="replace")[-2000:])
                 return 1
 
-            # даём первому проходу дописаться в историю
-            time.sleep(3)
+            # ждём завершения первого прохода, чтобы превью показало реальную статистику
+            deadline = time.time() + 60
+            while time.time() < deadline:
+                _, body = get(f"{base}/api/status")
+                snap0 = json.loads(body)
+                if not snap0.get("running") and snap0.get("latest_run"):
+                    break
+                time.sleep(1.0)
             page_status, page = get(base + "/")
             (log_dir / "dashboard_preview.html").write_text(page, encoding="utf-8")
             _, status_body = get(f"{base}/api/status")

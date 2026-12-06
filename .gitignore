@@ -9,7 +9,14 @@ logs/
 submit.zip
 *.zip
 pytest_out.txt
-.pytest_out.txt
+smoke_out.txt
+check_out.txt
+once_out.txt
+db_summary.txt
+git_log.txt
+git_status.txt
+ls_files.txt
+audit_view.txt
 
 # Питон-артефакты
 __pycache__/

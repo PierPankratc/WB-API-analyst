@@ -42,6 +42,11 @@ def collect() -> list[Path]:
 
 
 def main(argv: list[str]) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[union-attr]
+        except (AttributeError, OSError):  # pragma: no cover
+            pass
     out = Path(argv[0]) if argv else ROOT / "submit.zip"
     if out.is_absolute() is False:
         out = ROOT / out

@@ -162,7 +162,7 @@ def _summary(snap: dict) -> str:
                 (snap.get("warehouse_confirmed") or {}).get("name") or "не выбран"),
         ]
     )
-    running = '<span class="pill info">идёт проход</span>' if snap.get("running") else ""
+    running = "" if status == "running" else ('<span class="pill info">идёт проход</span>' if snap.get("running") else "")
     return (
         '<div class="card"><div class="row"><h2>Сводка</h2>{badge}{running}'
         '<span class="muted">следующий проход: {next}</span>'
@@ -340,8 +340,8 @@ def _details(snap: dict) -> str:
     raw = pretty({k: snap.get(k) for k in ("gate", "warehouse_confirmed", "reset_confirmed", "last_report")})
     return (
         '<div class="card"><h2>Настройки, метрики и сырой отчёт</h2>'
-        '<div class=row><table><tr><th>метрика</th><th>значение</th></tr>{misc}</table>'
-        '<table><th>хост</th><th>rps</th><th>токенов</th><th>на паузе</th>{lim}</table></div>'
+        "<div class=row><table><tr><th>метрика</th><th>значение</th></tr>{misc}</table>"
+        "<table><tr><th>хост</th><th>rps</th><th>токенов</th><th>на паузе</th></tr>{lim}</table></div>"
         "<details><summary>Все настройки</summary><table>{cfg}</table></details>"
         "<details><summary>Сырой отчёт последнего прохода (JSON)</summary><pre>{raw}</pre></details>"
         '<p class="muted">Полные тела всех запросов и ответов WB: <code>logs/wb_http.jsonl</code> '

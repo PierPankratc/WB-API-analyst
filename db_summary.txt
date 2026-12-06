@@ -1,7 +1,0 @@
-RUNS:
-  {'id': 2, 'started_at': '2026-12-06T16:30:47.728+03:00', 'finished_at': '2026-12-06T16:30:51.571+03:00', 'trigger': 'timer', 'mode': 'delta', 'status': 'ok', 'updated': 0, 'unchanged': 2906, 'failed': 0, 'planned': 0, 'duration_ms': 3839}
-  {'id': 1, 'started_at': '2026-12-06T16:26:02.675+03:00', 'finished_at': '2026-12-06T16:26:07.802+03:00', 'trigger': 'once', 'mode': 'delta', 'status': 'ok', 'updated': 949, 'unchanged': 1957, 'failed': 0, 'planned': 949, 'duration_ms': 5124}
-AUDIT OPS: {'warehouses.list': 8, 'cards.list': 12, 'stocks.read': 14, 'stocks.update': 2}
-AUDIT STATUSES: {'None': 18, '200': 17, '204': 1}
-PENDING: 0
-CATALOG: 2906

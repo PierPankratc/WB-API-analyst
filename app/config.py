@@ -48,6 +48,44 @@ DEFAULTS: dict[str, str] = {
 }
 
 
+# Канонические имена CLI: env-переменная -> имя параметра у argparse (dest).
+# Один словарь на весь проект: именно поэтому --port/--csv/--interval не могут «молча»
+# перестать применяться (раньше mapping жил в main.py и разъезжался с load_settings).
+CLI_KEYS: dict[str, str] = {
+    "WB_TOKEN": "token",
+    "WB_CONTENT_API_URL": "content_api_url",
+    "WB_MARKETPLACE_API_URL": "marketplace_api_url",
+    "WB_COMMON_API_URL": "common_api_url",
+    "WB_WAREHOUSE_ID": "warehouse_id",
+    "STOCKS_CSV_PATH": "csv",
+    "FILE_STABILITY_DELAY": "file_stability_delay",
+    "SYNC_INTERVAL_SECONDS": "interval",
+    "WB_BATCH_SIZE": "batch_size",
+    "WB_MAX_RETRIES": "retries",
+    "WB_MAX_AMOUNT": "max_amount",
+    "CATALOG_TTL_SECONDS": "catalog_ttl",
+    "WB_ISOLATE_ERRORS": "isolate_errors",
+    "CONFLICT_POLICY": "conflict_policy",
+    "RESET_GUARD_RATIO": "reset_guard_ratio",
+    "REQUIRE_CONFIRMATION": "require_confirmation",
+    "AUTO_CONFIRM_RESET": "confirm_reset",
+    "WB_HTTP_TIMEOUT": "http_timeout",
+    "WB_CONNECT_TIMEOUT": "connect_timeout",
+    "WB_MARKETPLACE_RPS": "marketplace_rps",
+    "WB_CONTENT_RPS": "content_rps",
+    "WB_BACKOFF_BASE": "backoff_base",
+    "WB_BACKOFF_CAP": "backoff_cap",
+    "WB_RATE_COOLDOWN": "rate_cooldown",
+    "DB_PATH": "db",
+    "LOG_DIR": "log_dir",
+    "LOG_MAX_BYTES": "log_max_bytes",
+    "LOG_BACKUP_COUNT": "log_backup_count",
+    "LOG_BODIES": "log_bodies",
+    "WEB_HOST": "host",
+    "WEB_PORT": "port",
+}
+
+
 def _read_env_file(path: Path) -> dict[str, str]:
     """Читает .env (через python-dotenv, при его отсутствии - простым парсером)."""
     out: dict[str, str] = {}
@@ -223,17 +261,18 @@ class Settings:
 def load_settings(cli: dict | None = None, env_file: Path | str | None = None) -> Settings:
     """Собирает настройки: CLI -> переменные окружения -> .env -> дефолты.
 
-    Ключи cli совпадают с именами настроек в нижнем регистре (wb_token, warehouse_id, ...).
+    Ключи cli — имена argparse-параметров из CLI_KEYS (token, warehouse_id, csv, interval, ...).
     """
-    cli = {k.lower(): v for k, v in (cli or {}).items()}
+    cli = cli or {}
     env_path = Path(env_file) if env_file is not None else DEFAULT_ENV_FILE
     file_env = _read_env_file(env_path)
     sources: dict[str, str] = {}
 
     def pick(name: str):
-        if name.lower() in cli and cli[name.lower()] is not None:
+        cli_key = CLI_KEYS.get(name, name.lower())
+        if cli_key in cli and cli[cli_key] is not None:
             sources[name] = "cli"
-            return cli[name.lower()]
+            return cli[cli_key]
         if os.environ.get(name):
             sources[name] = "env"
             return os.environ[name]

@@ -74,28 +74,23 @@ def to_settings_args(args: argparse.Namespace) -> dict:
 
 
 def prepare_settings(args: argparse.Namespace) -> Settings:
-    """CLI-флаги прокидываем в окружение процесса: так настройки остаются единственным механизмом."""
-    mapping = {
-        "warehouse_id": "WB_WAREHOUSE_ID",
-        "stocks_csv_path": "STOCKS_CSV_PATH",
-        "sync_interval_seconds": "SYNC_INTERVAL_SECONDS",
-        "web_port": "WEB_PORT",
-        "web_host": "WEB_HOST",
-        "wb_token": "WB_TOKEN",
-        "wb_batch_size": "WB_BATCH_SIZE",
-        "wb_max_retries": "WB_MAX_RETRIES",
+    """Переводит флаги командной строки в настройки без побочных эффектов для окружения.
+
+    Имена ключей берутся из app.config.CLI_KEYS — того же словаря, который читает
+    load_settings, поэтому CLI-флаг не может «потеряться» из-за рассинхрона имён.
+    """
+    cli = {
+        "token": args.token,
+        "warehouse_id": args.warehouse_id,
+        "csv": args.csv,
+        "interval": args.interval,
+        "port": args.port,
+        "host": args.host,
+        "batch_size": args.batch_size,
+        "retries": args.retries,
+        "confirm_reset": True if args.confirm_reset else None,
     }
-    for attr, env_name in mapping.items():
-        value = getattr(args, attr, None)
-        if value is not None:
-            import os
-
-            os.environ[env_name] = str(value)
-    if args.confirm_reset:
-        import os
-
-        os.environ["AUTO_CONFIRM_RESET"] = "true"
-    return load_settings(env_file=args.env if args.env else None)
+    return load_settings(cli=cli, env_file=args.env if args.env else None)
 
 
 def print_report(report) -> None:
