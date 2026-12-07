@@ -6,8 +6,13 @@
   GET  /api/status          — полное состояние сервиса в JSON
   GET  /api/runs            — история проходов
   GET  /api/audit           — хвост полного лога запросов/ответов WB
+  GET  /api/pending         — очередь непроведённых обновлений (по складам)
+  GET  /api/supply          — план поставки маркированных товаров (?create=1 — создать поставку)
   POST /api/run             — запустить проход немедленно (?full=1 — сверять всё, а не дельту)
   POST /actions/warehouse   — подтвердить выбор склада (форма warehouse_id)
+  POST /actions/warehouse-link — привязать имя склада из колонки «склад» выгрузки к складу WB
+                              (форма export_name + warehouse_id; нужно, когда появились новые склады)
+  POST /actions/supply      — собрать поставку (создаёт её только при create=1 в форме)
   POST /actions/confirm-reset — разрешить обнуление склада
 """
 from __future__ import annotations
@@ -27,13 +32,22 @@ def _parse_int_from_form(raw: bytes, field: str) -> int:
     Так сервис не требует python-multipart: форма на странице мониторинга отправляется
     браузером как urlencoded, и этого достаточно.
     """
+    raw_value = _parse_form(raw).get(field, "0") or "0"
+    try:
+        return int(raw_value)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _parse_form(raw: bytes) -> dict[str, str]:
+    """Все поля формы одним словарём (строки уже развернуты и обрезаны по пробелам)."""
     import urllib.parse
 
     try:
         params = urllib.parse.parse_qs(raw.decode("utf-8", "replace"))
-        return int((params.get(field) or ["0"])[0])
-    except (ValueError, TypeError):
-        return 0
+    except (UnicodeDecodeError, ValueError):
+        return {}
+    return {k: str(v[0]).strip() for k, v in params.items() if v}
 
 
 def create_app(rt: Runtime) -> FastAPI:
@@ -97,6 +111,11 @@ def create_app(rt: Runtime) -> FastAPI:
         rows = rt.store.pending_all()
         return {"count": len(rows), "items": rows}
 
+    @app.get("/api/supply")
+    async def supply(create: bool = Query(False)) -> dict:
+        """План поставки по маркированным товарам (создание поставки — только явный create=1)."""
+        return await rt.service.build_supply(create=create)
+
     @app.post("/api/run")
     async def run_now(full: bool = Query(False)) -> dict:
         return (await rt.service.run_now(force_full=full)).as_dict()
@@ -109,6 +128,28 @@ def create_app(rt: Runtime) -> FastAPI:
         else:
             await rt.service.confirm_warehouse(warehouse_id)
         return RedirectResponse(url="/", status_code=303)
+
+    @app.post("/actions/warehouse-link")
+    async def action_warehouse_link(request: Request) -> RedirectResponse:
+        """Привязка имени склада из колонки «склад» выгрузки к складу WB (решение оператора)."""
+        form = _parse_form(await request.body())
+        export_name = form.get("export_name", "")
+        try:
+            warehouse_id = int(form.get("warehouse_id", "0") or 0)
+        except ValueError:
+            warehouse_id = 0
+        if not export_name or not warehouse_id:
+            rt.logger.error("ACTION_LINK_BAD_INPUT export_name=%r warehouse_id=%r", export_name, warehouse_id)
+        else:
+            await rt.service.link_export_warehouse(export_name, warehouse_id)
+        return RedirectResponse(url="/", status_code=303)
+
+    @app.post("/actions/supply")
+    async def action_supply(request: Request) -> dict:
+        """Сборка поставки со страницы. Создаёт её только явный create=1."""
+        form = _parse_form(await request.body())
+        create = str(form.get("create", "")).lower() in {"1", "true", "on", "да"}
+        return await rt.service.build_supply(create=create)
 
     @app.post("/actions/confirm-reset")
     async def action_confirm_reset() -> RedirectResponse:

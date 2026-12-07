@@ -23,8 +23,9 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 from .audit import HttpAudit, now_iso
-from .config import Settings
-from .csv_parser import Issue, Snapshot, read_csv_file
+from .config import Settings, normalize_warehouse_name
+from .csv_parser import Issue, NO_WAREHOUSE, Snapshot, read_csv_file
+from .marking import CodeLedger, build_supply_plan, load_codes
 from .storage import Store, trim_issues
 from .wb_client import WBClient, WBError
 
@@ -43,12 +44,13 @@ STATUS_WAIT_RESET = "awaiting_reset_confirmation"
 
 @dataclass
 class Catalog:
-    """Связка баркод <-> chrtId, собранная из карточек WB."""
+    """Связка баркод <-> chrtId, собранная из карточек WB (+ признак маркировки)."""
 
     chrt_to_skus: dict[int, list[str]] = field(default_factory=dict)
     sku_to_chrts: dict[str, list[int]] = field(default_factory=dict)
     chrt_to_nm: dict[int, int | None] = field(default_factory=dict)
     chrt_to_vendor: dict[int, str] = field(default_factory=dict)
+    chrt_to_marked: dict[int, bool] = field(default_factory=dict)
     cards: int = 0
     source: str = "api"
     fetched_at: str = ""
@@ -57,6 +59,14 @@ class Catalog:
     @property
     def chrt_ids(self) -> list[int]:
         return list(self.chrt_to_skus)
+
+    @property
+    def marked_chrts(self) -> list[int]:
+        """Размеры, которые сама карточка WB помечает как маркированные (needKiz/kizMarked)."""
+        return [cid for cid, flag in self.chrt_to_marked.items() if flag]
+
+    def is_marked(self, chrt_id: int) -> bool:
+        return bool(self.chrt_to_marked.get(int(chrt_id)))
 
     @classmethod
     def from_rows(cls, rows: list[dict], source: str = "cache", cards: int = 0) -> "Catalog":
@@ -69,20 +79,47 @@ class Catalog:
             cat.chrt_to_skus[cid] = skus
             cat.chrt_to_nm[cid] = row.get("nm_id")
             cat.chrt_to_vendor[cid] = row.get("vendor_code") or ""
+            cat.chrt_to_marked[cid] = bool(row.get("need_kiz")) or bool(row.get("kiz_marked"))
             for sku in skus:
                 cat.sku_to_chrts.setdefault(sku, []).append(cid)
         return cat
 
 
 @dataclass
+class WarehouseTarget:
+    """Один склад, который сервис обновляет: склад WB + имя этого склада в выгрузке.
+
+    Складская программа пишет короче («Люберцы»), кабинет WB — длиннее («Склад Люберцы»),
+    поэтому связь хранится отдельно и разрешается в resolve_warehouses().
+    """
+
+    warehouse_id: int
+    warehouse_name: str      # имя из кабинета WB
+    export_name: str         # имя из колонки «склад» выгрузки (NO_WAREHOUSE, если колонки нет)
+    office_id: int | None = None
+    by: str = "map"          # map | config | confirmed | auto | single
+
+    def as_dict(self) -> dict:
+        return {
+            "warehouse_id": self.warehouse_id,
+            "warehouse_name": self.warehouse_name,
+            "export_name": self.export_name,
+            "office_id": self.office_id,
+            "by": self.by,
+        }
+
+
+@dataclass
 class Plan:
-    """Что именно надо отправить в WB: chrtId -> остаток, плюс всё, что не вошло."""
+    """Что именно надо отправить в WB для одного склада: chrtId -> остаток + всё, что не вошло."""
 
     desired: dict[int, int] = field(default_factory=dict)
     sku_of: dict[int, str] = field(default_factory=dict)
     issues: list[Issue] = field(default_factory=list)
     unknown_barcodes: list[str] = field(default_factory=list)
     mode: str = MODE_DELTA
+    warehouse_id: int | None = None
+    export_name: str = NO_WAREHOUSE
 
     @property
     def error_issues(self) -> list[Issue]:
@@ -149,48 +186,117 @@ class SyncService:
         # Бюджет HTTP-запросов текущего прохода (пересобирается в apply_changes)
         self._requests_left = 0
         self._budget_logged = False
+    def _match_target(
+        self, export_name: str, by_norm: dict[str, list[dict]], confirmed: dict[int, dict], active: list[dict]
+    ) -> WarehouseTarget | None:
+        """Сопоставляет имя склада из выгрузки со складом WB. None — если однозначно нельзя.
 
-    # ---------------- склад ----------------
-    async def resolve_warehouse(self) -> tuple[int | None, list[dict], str]:
-        """Выбирает склад FBS. Возвращает (warehouse_id, активные склады, сообщение).
+        Порядок источников (от явного к догадливому): привязка оператора со страницы ->
+        настройка WAREHOUSE_MAP -> единственное точное совпадение нормализованного имени ->
+        ранее подтверждённый склад с тем же именем -> WB_WAREHOUSE_ID, если его имя совпало.
+        «Первого попавшегося» не бывает: неверный склад означал бы обнуление чужих остатков.
+        """
+        if export_name == NO_WAREHOUSE:
+            # Колонки «склад» в выгрузке нет: прежний односкладный режим.
+            wid = None
+            if self.s.warehouse_id:
+                wid, by = int(self.s.warehouse_id), "config"
+            elif len(confirmed) == 1:
+                wid, by = next(iter(confirmed)), "confirmed"
+            elif len(active) == 1:
+                w = active[0]
+                return WarehouseTarget(int(w["id"]), w.get("name", ""), export_name, w.get("officeId"), "single")
+            else:
+                return None
+            w = next((x for x in active if int(x.get("id", 0)) == wid), None)
+            return (
+                WarehouseTarget(int(w["id"]), w.get("name", ""), export_name, w.get("officeId"), by) if w else None
+            )
 
-        Порядок: явная настройка -> подтверждённый оператором -> единственный склад на
-        аккаунте. Если складов несколько и выбор никто не подтвердил, сервис останавливается
-        и ждёт подтверждения — это тот самый случай «первый запуск» из ТЗ.
+        key = normalize_warehouse_name(export_name)
+        links = self.store.warehouse_links()
+        if key in links:
+            wid, by = int(links[key]), "operator"
+        elif key in self.s.warehouse_map:
+            wid, by = int(self.s.warehouse_map[key]), "map"
+        else:
+            cands = by_norm.get(key, [])
+            if len(cands) == 1:
+                w = cands[0]
+                return WarehouseTarget(int(w["id"]), w.get("name", ""), export_name, w.get("officeId"), "auto")
+            if len(cands) > 1:
+                return None  # несколько складов WB с одним именем — только ручная привязка
+            for wid_c, _rec in confirmed.items():
+                w = next((x for x in active if int(x.get("id", 0)) == wid_c), None)
+                if w and normalize_warehouse_name(w.get("name", "")) == key:
+                    return WarehouseTarget(int(w["id"]), w.get("name", ""), export_name, w.get("officeId"), "confirmed")
+            if self.s.warehouse_id:
+                w = next((x for x in active if int(x.get("id", 0)) == int(self.s.warehouse_id)), None)
+                if w and normalize_warehouse_name(w.get("name", "")) == key:
+                    return WarehouseTarget(int(w["id"]), w.get("name", ""), export_name, w.get("officeId"), "config")
+            return None
+
+        w = next((x for x in active if int(x.get("id", 0)) == wid), None)
+        if w is None:
+            return None
+        return WarehouseTarget(int(w["id"]), w.get("name", ""), export_name, w.get("officeId"), by)
+
+
+    # ---------------- склады ----------------
+    async def resolve_warehouses(self, snap: Snapshot) -> tuple[list[WarehouseTarget], list[dict], list[str], str]:
+        """Определяет, какие склады WB этот проход обязан обновить.
+
+        Возвращает (цели, активные склады, имена из выгрузки без сопоставления, сообщение).
+        Имена без сопоставления — причина остановиться: остатки такого склада не уедут никуда,
+        а их размеры на известных складах получили бы ложный ноль.
         """
         try:
             warehouses = await self.client.get_warehouses()
         except WBError as exc:
             self.log.error("WAREHOUSES_FAILED %s", exc.short())
-            return None, [], f"Не удалось получить список складов: {exc.short()}"
+            return [], [], [], f"Не удалось получить список складов: {exc.short()}"
 
         active = [w for w in warehouses if not w.get("isDeleting")]
-        configured = self.s.warehouse_id
-        if configured:
-            match = next((w for w in active if int(w.get("id", 0)) == int(configured)), None)
-            if match is None:
-                return None, active, (
-                    f"Склад id={configured} из настройки не найден среди активных: "
-                    f"{[(w.get('id'), w.get('name')) for w in active]}"
-                )
-            self.store.kv_set(
-                "warehouse_confirmed", {"id": match["id"], "name": match.get("name", ""), "by": "config"}
+        by_norm: dict[str, list[dict]] = {}
+        for w in active:
+            by_norm.setdefault(normalize_warehouse_name(w.get("name", "")), []).append(w)
+        confirmed = self.store.confirmed_warehouses()
+
+        export_names = snap.warehouse_names if snap.has_warehouse_column else [NO_WAREHOUSE]
+        targets: list[WarehouseTarget] = []
+        unresolved: list[str] = []
+        for name in export_names:
+            target = self._match_target(name, by_norm, confirmed, active)
+            if target is None:
+                unresolved.append(name)
+                continue
+            targets.append(target)
+            # Единственный склад и точное совпадение имени подтверждаем, чтобы следующая
+            # перезапись файла не останавливала сервис (прежнее поведение сохранено).
+            if target.by in ("single", "auto"):
+                self.store.confirm_warehouse(target.warehouse_id, target.warehouse_name, by=target.by)
+
+        if not targets and not unresolved:
+            return [], active, [], "На аккаунте нет ни одного активного склада FBS"
+        parts = [
+            f"{t.export_name or '(колонки склада нет)'} -> {t.warehouse_name} (id={t.warehouse_id}, {t.by})"
+            for t in targets
+        ]
+        message = "Склады прохода: " + "; ".join(parts) if parts else "Склады не сопоставлены"
+        if unresolved:
+            message += (
+                "; не сопоставлены имена выгрузки: "
+                + ", ".join(repr(n or "(пусто)") for n in unresolved)
+                + " — привяжите их настройкой WAREHOUSE_MAP или на странице мониторинга"
             )
-            return int(match["id"]), active, f"Склад задан настройкой: {match.get('name')} (id={match['id']})"
+        self.log.info("WAREHOUSES_RESOLVED целей=%d несопоставленных=%d %s", len(targets), len(unresolved), message)
+        return targets, active, unresolved, message
 
-        confirmed = self.store.kv_get("warehouse_confirmed") or {}
-        cid = confirmed.get("id")
-        if cid and any(int(w.get("id", 0)) == int(cid) for w in active):
-            return int(cid), active, f"Склад подтверждён оператором: {confirmed.get('name')} (id={cid})"
-
-        if len(active) == 1:
-            w = active[0]
-            self.store.kv_set("warehouse_confirmed", {"id": w["id"], "name": w.get("name", ""), "by": "auto"})
-            return int(w["id"]), active, f"Один активный склад, выбран автоматически: {w.get('name')}"
-
-        return None, active, (
-            f"На аккаунте {len(active)} складов — автоматический выбор невозможен, нужно подтверждение оператора"
-        )
+    async def resolve_warehouse(self) -> tuple[int | None, list[dict], str]:
+        """Прежний однскладный интерфейс (--check и внешние скрипты): первая цель прохода."""
+        snap = read_csv_file(self.s.stocks_csv_path, self.s.max_amount)
+        targets, active, _unresolved, message = await self.resolve_warehouses(snap)
+        return (targets[0].warehouse_id if targets else None), active, message
 
     # ---------------- каталог ----------------
     async def ensure_catalog(self, force: bool = False) -> Catalog:
@@ -223,6 +329,11 @@ class SyncService:
                         "nm_id": card.get("nmID") or card.get("nmId"),
                         "skus": [str(s) for s in (size.get("skus") or [])],
                         "vendor_code": card.get("vendorCode") or "",
+                        # Признаки маркировки Честного знака из карточки WB. На учебном стенде
+                        # они всегда false у всех карточек, поэтому основным источником остаётся
+                        # MARKED_VENDOR_CODES; здесь — поддержка боевого контура без правок кода.
+                        "need_kiz": bool(card.get("needKiz")),
+                        "kiz_marked": bool(card.get("kizMarked")),
                     }
                 )
         if not rows:
@@ -245,19 +356,23 @@ class SyncService:
 
 
     # ---------------- план обновления ----------------
-    def build_plan(self, snap: Snapshot, catalog: Catalog, mode: str) -> Plan:
-        """Превращает выгрузку в план «chrtId -> остаток» для конкретного склада.
+    def build_plan(self, snap: Snapshot, catalog: Catalog, mode: str, target: WarehouseTarget | None = None) -> Plan:
+        """Превращает выгрузку в план «chrtId -> остаток» для одного склада.
 
         Правила:
+          * берутся только остатки склада target.export_name (колонка «склад» выгрузки);
           * баркоды, которых нет в карточках WB, в план не попадают (их некуда отправлять) —
             они идут в отчёт как SKU_NOT_IN_CATALOG;
-          * размеры WB, чьи баркоды не попали в выгрузку, получают 0 (не продать лишнего);
+          * размеры WB, чьи баркоды не попали в выгрузку этого склада, получают 0
+            (не продать лишнего);
           * если у одного размера несколько баркодов с разными остатками — 0 + ошибка в отчёт;
-          * при недоступной выгрузке (mode=reset_all) обнуляются все размеры.
+          * при недоступной выгрузке (mode=reset_all) обнуляются все размеры склада.
         """
-        plan = Plan(mode=mode)
-        plan.issues.extend(snap.issues)
+        export_name = target.export_name if target else NO_WAREHOUSE
+        plan = Plan(mode=mode, warehouse_id=int(target.warehouse_id) if target else None, export_name=export_name)
+        plan.issues.extend(snap.scoped_issues(export_name))
 
+        items = snap.items_for(export_name)
         if mode == MODE_RESET:
             for cid, skus in catalog.chrt_to_skus.items():
                 plan.desired[cid] = 0
@@ -266,7 +381,9 @@ class SyncService:
             plan.issues.append(
                 Issue(
                     "RESET_ALL",
-                    f"Выгрузка недоступна ({reason}) — обнуляем все {len(plan.desired)} размеров склада",
+                    f"Выгрузка недоступна ({reason}) — обнуляем все {len(plan.desired)} размеров склада "
+                    f"{target.warehouse_name if target else ''} (id={plan.warehouse_id})",
+                    warehouse=export_name,
                 )
             )
             return plan
@@ -275,7 +392,7 @@ class SyncService:
             plan.sku_of[cid] = skus[0] if skus else ""
             seen: dict[int, list[str]] = {}
             for sku in skus:
-                item = snap.items.get(sku)
+                item = items.get(sku)
                 if item is not None:
                     seen.setdefault(item.amount, []).append(sku)
             if not seen:
@@ -283,9 +400,11 @@ class SyncService:
                 plan.issues.append(
                     Issue(
                         "NOT_IN_EXPORT",
-                        "Ни один баркод размера не попал в выгрузку — отправляем 0, чтобы не продать лишнего",
+                        "Ни один баркод размера не попал в выгрузку этого склада — отправляем 0, "
+                        "чтобы не продать лишнего",
                         barcode=",".join(skus),
                         applied=0,
+                        warehouse=export_name,
                     )
                 )
                 continue
@@ -304,6 +423,7 @@ class SyncService:
                         f"отправляем {applied} (политика CONFLICT_POLICY={self.s.conflict_policy})",
                         barcode=",".join(skus),
                         applied=applied,
+                        warehouse=export_name,
                     )
                 )
                 continue
@@ -311,10 +431,10 @@ class SyncService:
             plan.desired[cid] = amount
             plan.sku_of[cid] = seen[amount][0]
 
-        unknown = [b for b in snap.items if b not in catalog.sku_to_chrts]
+        unknown = [b for b in items if b not in catalog.sku_to_chrts]
         plan.unknown_barcodes = sorted(unknown)
         for barcode in plan.unknown_barcodes:
-            item = snap.items[barcode]
+            item = items[barcode]
             plan.issues.append(
                 Issue(
                     "SKU_NOT_IN_CATALOG",
@@ -322,16 +442,28 @@ class SyncService:
                     barcode=barcode,
                     line_no=item.line_no,
                     raw=item.raw,
+                    warehouse=export_name,
                 )
             )
         return plan
 
-    def reset_signature(self, mode: str, snap: Snapshot, known: int) -> str:
-        """Подпись опасного сценария: подтверждение действует только для неё, а не «навсегда»."""
-        return f"{mode}:{known}:{snap.signature()}"
+    def reset_signature(self, mode: str, snap: Snapshot, known: int, warehouse_id: int | None = None) -> str:
+        """Подпись опасного сценария: подтверждение действует только для неё, а не «навсегда».
+
+        Склад в подписи обязателен: иначе подтверждение обнуления одного склада молча
+        разрешило бы обнулить другой.
+        """
+        wh = int(warehouse_id) if warehouse_id is not None else 0
+        return f"{mode}:{wh}:{known}:{snap.signature()}"
 
     def confirmation_needed(
-        self, mode: str, signature: str, covered: int, known: int, prev_covered: int = 0
+        self,
+        mode: str,
+        signature: str,
+        covered: int,
+        known: int,
+        prev_covered: int = 0,
+        target: WarehouseTarget | None = None,
     ) -> tuple[bool, dict]:
         """Нужно ли остановиться и ждать подтверждения оператора."""
         if not self.s.require_confirmation or self.s.auto_confirm_reset:
@@ -339,18 +471,19 @@ class SyncService:
         confirmed = self.store.kv_get("reset_confirmed") or {}
         if confirmed.get("signature") == signature:
             return False, {}
+        where = f"склад {target.warehouse_name} (id={target.warehouse_id})" if target else "склад"
         if mode == MODE_RESET:
             message = (
-                "Файл выгрузки отсутствует или пуст. По ТЗ остатки нужно обнулить, но это "
-                f"обнулит весь склад ({known} размеров). Подтвердите действие кнопкой на странице "
+                f"Файл выгрузки отсутствует или пуст. По ТЗ остатки нужно обнулить, но это "
+                f"обнулит весь {where} ({known} размеров). Подтвердите действие на странице "
                 "мониторинга, флагом --confirm-reset или настройкой AUTO_CONFIRM_RESET=true."
             )
         else:
             message = (
-                f"Выгрузка резко усохла: было покрыто {prev_covered} размеров, стало {covered} "
-                f"(порог {int(self.s.reset_guard_ratio * 100)}%). Непокрытые размеры получат 0 — всего "
-                f"на складе {known} размеров. Возможно, складская программа выгрузила файл частично: "
-                "подтвердите обнуление или разберитесь с выгрузкой."
+                f"Выгрузка склада {target.warehouse_name if target else ''} резко усохла: было покрыто "
+                f"{prev_covered} размеров, стало {covered} (порог {int(self.s.reset_guard_ratio * 100)}%). "
+                f"Непокрытые размеры получат 0 — всего на складе {known} размеров. Возможно, складская "
+                "программа выгрузила файл частично: подтвердите обнуление или разберитесь с выгрузкой."
             )
         return True, {
             "type": STATUS_WAIT_RESET,
@@ -360,6 +493,9 @@ class SyncService:
             "covered": covered,
             "prev_covered": prev_covered,
             "known": known,
+            "warehouse_id": int(target.warehouse_id) if target else None,
+            "warehouse_name": target.warehouse_name if target else "",
+            "export_warehouse": target.export_name if target else NO_WAREHOUSE,
         }
 
     # ---------------- чтение текущего состояния WB ----------------
@@ -404,22 +540,25 @@ class SyncService:
             )
 
     async def apply_changes(self, warehouse_id: int, changes: list[tuple[int, int, str]]) -> tuple[list[int], list[dict]]:
-        """Отправляет изменения батчами по WB_BATCH_SIZE. Возвращает (успешные chrtId, список сбоев)."""
+        """Отправляет изменения склада батчами по WB_BATCH_SIZE.
+
+        Возвращает (успешные chrtId, список сбоев). Бюджет запросов (`self._requests_left`)
+        устанавливается один раз на проход в _finish_pass: лимит WB считается по аккаунту,
+        поэтому на два склада его надо делить, а не восстанавливать для каждого.
+        """
         ok: list[int] = []
         failed: list[dict] = []
         batches = list(WBClient.chunk(changes, self.s.batch_size))
-        self._requests_left = self.s.max_requests_per_pass
-        self._budget_logged = False
         self.log.info(
-            "SEND_START позиций=%d батчей=%d склад=%s бюджет_запросов=%d",
-            len(changes), len(batches), warehouse_id, self.s.max_requests_per_pass,
+            "SEND_START склад=%s позиций=%d батчей=%d бюджет_осталось=%d",
+            warehouse_id, len(changes), len(batches), self._requests_left,
         )
         for batch in batches:
             if self._requests_left <= 0:
                 self._mark_budget_exceeded(failed, batch)
                 continue
             await self._send_batch(warehouse_id, batch, ok, failed)
-        self.log.info("SEND_DONE обновлено=%d сбоев=%d", len(ok), len(failed))
+        self.log.info("SEND_DONE склад=%s обновлено=%d сбоев=%d", warehouse_id, len(ok), len(failed))
         return ok, failed
 
     async def _send_batch(
@@ -594,46 +733,13 @@ class SyncService:
 
     async def _pass(self, report: PassReport, force_full: bool) -> None:
         self.log.info(
-            "PASS_START trigger=%s склад_из_настройки=%s файл=%s",
-            report.trigger, self.s.warehouse_id, self.s.stocks_csv_path,
+            "PASS_START trigger=%s склад_из_настройки=%s карта_складов=%s файл=%s",
+            report.trigger, self.s.warehouse_id, self.s.warehouse_map or "-", self.s.stocks_csv_path,
         )
 
-        # 1. Склад
-        wh_id, warehouses, message = await self.resolve_warehouse()
-        report.message = message
-        report.counters["warehouse_id"] = wh_id
-        if wh_id is None:
-            report.status = STATUS_ERROR if not warehouses else STATUS_WAIT_WAREHOUSE
-            report.gate = {
-                "type": STATUS_WAIT_WAREHOUSE,
-                "message": message,
-                "warehouses": [
-                    {"id": w.get("id"), "name": w.get("name"), "office_id": w.get("officeId")}
-                    for w in warehouses
-                ],
-            }
-            report.issues.append(Issue("WAREHOUSE_GATE", message).as_dict())
-            self.state["gate"] = report.gate
-            self.log.warning("AWAITING_CONFIRMATION %s", message)
-            return
-
-        # 2. Каталог карточек (баркод <-> chrtId)
-        catalog = await self.ensure_catalog()
-        known = len(catalog.chrt_to_skus)
-        report.counters.update(
-            {"catalog": known, "catalog_source": catalog.source, "catalog_cards": catalog.cards}
-        )
-        if catalog.stale:
-            report.issues.append(
-                Issue("CATALOG_FROM_CACHE", "Карточки взяты из кэша: Content API не ответил").as_dict()
-            )
-        if known == 0:
-            report.status = STATUS_ERROR
-            report.message = "В кабинете нет ни одной карточки с размерами — обновлять нечего"
-            return
-
-        # 3. Выгрузка. Если файла нет или он пуст/битый — перечитываем: складская программа
-        #    может перезаписывать stocks.csv неатомарно.
+        # 1. Выгрузка (имена складов из неё нужны для выбора складов прохода).
+        #    Если файла нет или он пуст/битый — перечитываем: складская программа может
+        #    перезаписывать stocks.csv неатомарно.
         snap = read_csv_file(self.s.stocks_csv_path, self.s.max_amount)
         if not snap.usable:
             self.log.warning(
@@ -651,8 +757,8 @@ class SyncService:
                 )
             snap = again
 
-        # 3а. Файл существует, но читается плохо (его держит складская программа) — это НЕ случай
-        #     «остатков нет». Обнулять склад из-за блокировки нельзя: проход пропускается,
+        # 1а. Файл существует, но читается плохо (его держит складская программа) — это НЕ случай
+        #     «остатков нет». Обнулять склад из-за блокировки нельзя: проход пропускается целиком,
         #     в WB не уходит ни один запрос, остатки остаются как были, ошибка видна на странице.
         if snap.blocked and not snap.usable:
             report.mode = MODE_SKIP
@@ -671,7 +777,7 @@ class SyncService:
                     "file_blocked": 1,
                     "file_size": snap.size,
                     "csv_rows": 0,
-                    "csv_items": 0,
+                    "csv_positions": 0,
                     "planned": 0,
                     "updated": 0,
                     "failed": 0,
@@ -680,23 +786,11 @@ class SyncService:
             self.log.error("PASS_SKIPPED %s", report.message)
             return
 
-        # 4. Режим прохода. «Усыхание» сравниваем с предыдущим проходом, а не с размером каталога:
-        #    выгрузка вправе постоянно покрывать только часть ассортимента, но не должна внезапно терять её.
-        prev_covered = int(self.store.kv_get("last_covered") or 0)
-        if snap.usable:
-            covered = sum(
-                1 for cid, skus in catalog.chrt_to_skus.items() if any(s in snap.items for s in skus)
-            )
-            mode = MODE_SHRINK if prev_covered and covered < prev_covered * self.s.reset_guard_ratio else MODE_DELTA
-        else:
-            covered = 0
-            mode = MODE_RESET
-        report.mode = mode
         report.counters.update(
             {
                 "csv_rows": snap.rows_data,
-                "csv_items": len(snap.items),
-                "covered": covered,
+                "csv_positions": snap.positions,
+                "csv_warehouses": snap.counts()["warehouses"],
                 "file_exists": int(snap.exists),
                 "file_empty": int(snap.empty),
                 "file_blocked": 0,
@@ -704,36 +798,117 @@ class SyncService:
                 "file_sha": snap.sha256[:16],
             }
         )
-        plan = self.build_plan(snap, catalog, mode)
-        report.issues = [i.as_dict() for i in plan.issues]
-        if mode == MODE_SHRINK:
+        # 2. Склады прохода: имена из колонки «склад» должны разрешиться в warehouseId.
+        #    Несопоставленное имя останавливает проход: остатки такого склада не уедут никуда,
+        #    а его размеры на известных складах получили бы ложный ноль.
+        targets, warehouses, unresolved, message = await self.resolve_warehouses(snap)
+        report.message = message
+        report.counters["warehouse_id"] = targets[0].warehouse_id if targets else None
+        report.counters["warehouses"] = [t.as_dict() for t in targets]
+        if not targets or unresolved:
+            report.status = STATUS_ERROR if not warehouses else STATUS_WAIT_WAREHOUSE
+            report.gate = {
+                "type": STATUS_WAIT_WAREHOUSE,
+                "message": message,
+                "unresolved": unresolved,
+                "warehouses": [
+                    {"id": w.get("id"), "name": w.get("name"), "office_id": w.get("officeId")}
+                    for w in warehouses
+                ],
+            }
+            report.issues.append(Issue("WAREHOUSE_GATE", message).as_dict())
+            self.state["gate"] = report.gate
+            self.log.warning("AWAITING_CONFIRMATION %s", message)
+            return
+
+        # 3. Каталог карточек (баркод <-> chrtId + признак маркировки)
+        catalog = await self.ensure_catalog()
+        known = len(catalog.chrt_to_skus)
+        report.counters.update(
+            {
+                "catalog": known,
+                "catalog_source": catalog.source,
+                "catalog_cards": catalog.cards,
+                "catalog_marked": len(catalog.marked_chrts),
+            }
+        )
+        if catalog.stale:
             report.issues.append(
-                Issue(
-                    "SHRINK_DETECTED",
-                    f"Покрытие выгрузки упало с {prev_covered} до {covered} размеров "
-                    f"(порог {int(self.s.reset_guard_ratio * 100)}%): непокрытые отправлены в 0. "
-                    "Проверьте, не выгрузила ли складская программа частичный файл.",
-                ).as_dict()
+                Issue("CATALOG_FROM_CACHE", "Карточки взяты из кэша: Content API не ответил").as_dict()
             )
-        await self._finish_pass(report, wh_id, plan, known, covered, prev_covered, mode, snap, force_full)
+        if known == 0:
+            report.status = STATUS_ERROR
+            report.message = "В кабинете нет ни одной карточки с размерами — обновлять нечего"
+            return
+
+        # 4. Режим и план по каждому складу. «Усыхание» сравниваем с прошлым проходом этого же
+        #    склада: выгрузка вправе покрывать часть ассортимента, но не должна внезапно терять её.
+        prev_covered_map = self.store.load_covered()
+        plans: dict[int, Plan] = {}
+        covered_map: dict[int, int] = {}
+        mode_rank = {MODE_DELTA: 0, MODE_SHRINK: 1, MODE_RESET: 2}
+        worst_mode = MODE_DELTA
+        for target in targets:
+            items = snap.items_for(target.export_name)
+            if snap.usable:
+                covered = sum(1 for _cid, skus in catalog.chrt_to_skus.items() if any(s in items for s in skus))
+                prev = int(prev_covered_map.get(int(target.warehouse_id), 0))
+                mode = MODE_SHRINK if prev and covered < prev * self.s.reset_guard_ratio else MODE_DELTA
+            else:
+                covered = 0
+                mode = MODE_RESET
+            covered_map[int(target.warehouse_id)] = covered
+            if mode == MODE_SHRINK:
+                report.issues.append(
+                    Issue(
+                        "SHRINK_DETECTED",
+                        f"Склад {target.warehouse_name} (id={target.warehouse_id}): покрытие упало с {prev} "
+                        f"до {covered} размеров (порог {int(self.s.reset_guard_ratio * 100)}%) — непокрытые "
+                        "отправлены в 0. Проверьте, не выгрузила ли складская программа частичный файл.",
+                        warehouse=target.export_name,
+                    ).as_dict()
+                )
+            if mode_rank[mode] > mode_rank[worst_mode]:
+                worst_mode = mode
+            plans[int(target.warehouse_id)] = self.build_plan(snap, catalog, mode, target)
+
+        report.mode = worst_mode
+        report.counters["covered"] = sum(covered_map.values())
+        report.counters["covered_by_warehouse"] = covered_map
+        report.issues.extend([i.as_dict() for plan in plans.values() for i in plan.issues])
+        report.counters["unknown_barcodes"] = sum(len(p.unknown_barcodes) for p in plans.values())
+
+        await self._finish_pass(report, targets, plans, catalog, snap, known, covered_map, prev_covered_map, force_full)
 
 
     async def _finish_pass(
         self,
         report: PassReport,
-        wh_id: int,
-        plan: Plan,
-        known: int,
-        covered: int,
-        prev_covered: int,
-        mode: str,
+        targets: list[WarehouseTarget],
+        plans: dict[int, Plan],
+        catalog: Catalog,
         snap: Snapshot,
+        known: int,
+        covered_map: dict[int, int],
+        prev_covered_map: dict[int, int],
         force_full: bool,
     ) -> None:
-        # 5. Опасные режимы (нет файла / выгрузка резко усохла) ждут подтверждения оператора
-        if mode in (MODE_RESET, MODE_SHRINK):
-            sig = self.reset_signature(mode, snap, known)
-            need, gate = self.confirmation_needed(mode, sig, covered, known, prev_covered)
+        # 5. Опасные режимы (нет файла / выгрузка резко усохла) проверяются по каждому складу
+        #    отдельно: один склад мог покрыться полностью, а другой — нет. Подтверждения требует
+        #    хоть один склад -> весь проход останавливается, в WB не уходит ни один запрос.
+        for target in targets:
+            plan = plans[int(target.warehouse_id)]
+            if plan.mode not in (MODE_RESET, MODE_SHRINK):
+                continue
+            sig = self.reset_signature(plan.mode, snap, known, target.warehouse_id)
+            need, gate = self.confirmation_needed(
+                plan.mode,
+                sig,
+                covered_map[int(target.warehouse_id)],
+                known,
+                int(prev_covered_map.get(int(target.warehouse_id), 0)),
+                target,
+            )
             if need:
                 report.status = STATUS_WAIT_RESET
                 report.gate = gate
@@ -741,23 +916,76 @@ class SyncService:
                 self.state["gate"] = gate
                 self.log.warning("AWAITING_CONFIRMATION %s", report.message)
                 return
-            self.store.kv_set("reset_confirmed", {"signature": sig, "at": now_iso(), "by": "auto"})
+            self.store.kv_set(
+                "reset_confirmed",
+                {
+                    "signature": sig,
+                    "at": now_iso(),
+                    "by": "auto",
+                    "warehouse_id": int(target.warehouse_id),
+                },
+            )
 
-        # 6. Дельта: читаем остатки WB и шлём только расхождения
-        current, read_ok, read_issue = await self.read_current(wh_id, list(plan.desired))
-        if read_issue:
-            report.issues.append(read_issue.as_dict())
-            report.counters["stocks_read"] = 0
+        # Бюджет запросов — один на весь проход: лимит WB считается по аккаунту, а не по складу.
+        self._requests_left = self.s.max_requests_per_pass
+        self._budget_logged = False
+
+        snapshot = self.store.load_snapshot()
+        totals = {"planned": 0, "updated": 0, "failed": 0, "unchanged": 0, "absent_zero": 0, "stocks_read": 0}
+        by_warehouse: dict[str, dict] = {}
+        for target in targets:
+            plan = plans[int(target.warehouse_id)]
+            result = await self._send_warehouse_plan(report, target, plan, snapshot, force_full)
+            by_warehouse[str(target.warehouse_id)] = result
+            for key in totals:
+                totals[key] += result.get(key, 0)
+            if plan.mode == MODE_DELTA:
+                self.store.save_covered(target.warehouse_id, covered_map[int(target.warehouse_id)])
+
+        # 8. Маркировка Честного знака: какие задания по маркированным товарам обеспечены кодами
+        if self.s.marked_set or catalog.marked_chrts:
+            marking = build_supply_plan(self.s, catalog, snap, targets)
+            report.issues.extend(i.as_dict() for i in marking.issues)
+            report.counters["marking"] = marking.counters()
+            self.state["supply_plan"] = marking.as_dict()
         else:
-            report.counters["stocks_read"] = len(current)
+            self.state.pop("supply_plan", None)
+
+        report.counters.update(totals)
+        report.counters["by_warehouse"] = by_warehouse
+        report.counters["requests_budget_left"] = self._requests_left
+        report.status = STATUS_OK if not report.errors else STATUS_PARTIAL
+
+        names = ", ".join(f"{t.warehouse_name} (id={t.warehouse_id})" for t in targets)
+        report.message = (
+            f"Склады {names}: обновлено {totals['updated']}, без изменений "
+            f"{totals['unchanged'] + totals['absent_zero']}, не прошло {totals['failed']}; "
+            f"выгрузка {snap.rows_data} строк, размеров в WB {known}"
+        )
+        self.log.info("PASS_%s %s", report.status.upper(), report.message)
+
+    async def _send_warehouse_plan(
+        self,
+        report: PassReport,
+        target: WarehouseTarget,
+        plan: Plan,
+        snapshot: dict[tuple[int, int], int],
+        force_full: bool,
+    ) -> dict:
+        """Дельта + отправка + очередь повторов для одного склада. Возвращает его счётчики."""
+        wh_id = int(target.warehouse_id)
+        # 6. Дельта: читаем остатки WB этого склада и шлём только расхождения
+        current, read_ok, read_issue = await self.read_current(wh_id, list(plan.desired))
+        stocks_read = 0 if read_issue else len(current)
         # Пустой склад — это успешное чтение: сверяемся с пустотой, а не с локальным снимком.
-        # Снимок подставляется только когда чтение реально упало.
+        # Снимок подставляется только когда чтение реально упало (тогда в отчёт идёт
+        # STOCKS_READ_FAILED). Иначе один склад затирал бы остатки другого.
         if force_full:
             baseline: dict[int, int] = {}
         elif read_ok:
             baseline = current
         else:
-            baseline = self.store.load_snapshot()
+            baseline = self.store.snapshot_for(wh_id)
 
         changes: list[tuple[int, int, str]] = []
         unchanged = 0
@@ -774,43 +1002,51 @@ class SyncService:
             else:
                 changes.append((cid, amt, plan.sku_of.get(cid, "")))
 
-        # Не прошедшее в прошлых проходах повторяем обязательно (требование «пока не пройдёт»)
+        # Не прошедшее в прошлых проходах на ЭТОМ складе повторяем обязательно
+        # (требование «повторять, пока не пройдёт»)
         chosen = {cid for cid, _, _ in changes}
-        for row in self.store.pending_all():
+        for row in self.store.pending_all(wh_id):
             cid = int(row["chrt_id"])
             if cid in plan.desired and cid not in chosen:
                 changes.append((cid, plan.desired[cid], plan.sku_of.get(cid, "")))
                 chosen.add(cid)
 
-        report.counters.update({"planned": len(changes), "unchanged": unchanged, "absent_zero": absent_zero})
-        report.counters["unknown_barcodes"] = len(plan.unknown_barcodes)
-
-        # 7. Отправка батчами
+        # 7. Отправка батчами (бюджет запросов — общий на проход)
         ok_ids, failed = await self.apply_changes(wh_id, changes)
-        report.errors = failed
-        report.counters.update({"updated": len(ok_ids), "failed": len(failed)})
-        self.store.pending_settle(ok_ids, failed)
+        for f in failed:
+            f["warehouse_id"] = wh_id
+            f["warehouse_name"] = target.warehouse_name
+        report.errors.extend(failed)
+        self.store.pending_settle(wh_id, ok_ids, failed)
 
         # 8. Снимок переданного (пригодится, если чтение остатков WB в следующем проходе упадёт)
-        snapshot = self.store.load_snapshot()
         for cid in ok_ids:
-            snapshot[int(cid)] = int(plan.desired[int(cid)])
+            snapshot[(wh_id, int(cid))] = int(plan.desired[int(cid)])
         self.store.save_snapshot(snapshot)
 
         for f in failed[:200]:
             self.log.error(
-                "ОБНОВЛЕНИЕ НЕ ПРОШЛО chrtId=%s баркод=%s остаток=%s попыток=%s HTTP=%s код=%s: %s",
-                f["chrt_id"], f["sku"], f["amount"], f["attempts"], f["status"], f["code"], f["error"],
+                "ОБНОВЛЕНИЕ НЕ ПРОШЛО склад=%s chrtId=%s баркод=%s остаток=%s попыток=%s HTTP=%s код=%s: %s",
+                wh_id, f["chrt_id"], f["sku"], f["amount"], f["attempts"], f["status"], f["code"], f["error"],
             )
 
-        report.status = STATUS_OK if not failed else STATUS_PARTIAL
-        if mode == MODE_DELTA:
-            self.store.kv_set("last_covered", covered)
-        report.message = (
-            f"Склад {wh_id}: обновлено {len(ok_ids)}, без изменений {unchanged + absent_zero}, "
-            f"не прошло {len(failed)}; выгрузка {snap.rows_data} строк, размеров в WB {known}"
-        )
-        self.log.info("PASS_%s %s", report.status.upper(), report.message)
+        counters = {
+            "warehouse_id": wh_id,
+            "warehouse_name": target.warehouse_name,
+            "export_warehouse": target.export_name,
+            "mode": plan.mode,
+            "desired": len(plan.desired),
+            "planned": len(changes),
+            "unchanged": unchanged,
+            "absent_zero": absent_zero,
+            "updated": len(ok_ids),
+            "failed": len(failed),
+            "stocks_read": stocks_read,
+            "unknown_barcodes": len(plan.unknown_barcodes),
+            "pending_left": self.store.pending_count(wh_id),
+        }
+        self.log.info("WAREHOUSE_PASS склад=%s %s", wh_id, counters)
+        return counters
 
     def _persist(self, report: PassReport) -> None:
         """Сохраняет итог прохода в SQLite (история для страницы мониторинга)."""
@@ -834,7 +1070,7 @@ class SyncService:
             file_sha=c.get("file_sha"),
             rows_total=c.get("csv_rows"),
             rows_data=c.get("csv_rows"),
-            csv_items=c.get("csv_items"),
+            csv_items=c.get("csv_positions"),
             chrt_known=c.get("catalog"),
             planned=c.get("planned"),
             sent=c.get("planned"),
@@ -863,6 +1099,9 @@ class SyncService:
             "client": self.client.rate_snapshot(),
             "settings": self.s.public_dict(),
             "warehouse_confirmed": self.store.kv_get("warehouse_confirmed"),
+            "warehouses_confirmed": self.store.confirmed_warehouses(),
+            "warehouse_links": self.store.warehouse_links(),
+            "supply_plan": state.get("supply_plan"),
             "reset_confirmed": self.store.kv_get("reset_confirmed"),
             "pending": self.store.pending_all()[:200],
             "runs": self.store.runs(15),
@@ -872,17 +1111,41 @@ class SyncService:
         """Ручной проход (кнопка «Прогнать сейчас» и режим --once)."""
         return await self.run_pass("manual", force_full=force_full)
 
-    async def confirm_warehouse(self, warehouse_id: int, by: str = "ui") -> dict:
-        """Подтверждает выбор склада, когда их несколько, и сразу делает проход."""
-        name = ""
+    async def _warehouse_name(self, warehouse_id: int) -> str:
         try:
             for w in await self.client.get_warehouses():
                 if int(w.get("id", 0)) == int(warehouse_id):
-                    name = w.get("name", "")
+                    return w.get("name", "")
         except WBError as exc:
             self.log.warning("WAREHOUSE_LOOKUP_FAILED %s", exc.short())
-        self.store.kv_set("warehouse_confirmed", {"id": int(warehouse_id), "name": name, "by": by})
+        return ""
+
+    async def confirm_warehouse(self, warehouse_id: int, by: str = "ui") -> dict:
+        """Подтверждает склад как объект обновления и сразу делает проход.
+
+        Нужно, когда автоматического сопоставления по имени мало: подтверждение хранится в
+        SQLite и переживает рестарт процесса.
+        """
+        name = await self._warehouse_name(warehouse_id)
+        self.store.confirm_warehouse(int(warehouse_id), name, by=by)
         self.log.info("WAREHOUSE_CONFIRMED id=%s (%s) источником %s", warehouse_id, name, by)
+        return (await self.run_pass("manual")).as_dict()
+
+    async def link_export_warehouse(self, export_name: str, warehouse_id: int, by: str = "ui") -> dict:
+        """Привязывает имя склада из колонки «склад» выгрузки к складу WB и сразу прогоняет.
+
+        Это то, что нужно, когда складская программа называет склад короче кабинета
+        («Люберцы» против «Склад Люберцы») и сопоставления по имени мало: связка
+        сохраняется в БД и применяется во всех следующих проходах.
+        """
+        key = normalize_warehouse_name(export_name)
+        name = await self._warehouse_name(warehouse_id)
+        self.store.link_warehouse(key, int(warehouse_id))
+        self.store.confirm_warehouse(int(warehouse_id), name, by=f"link:{by}")
+        self.log.info(
+            "WAREHOUSE_LINKED выгрузка=%s (ключ %s) -> склад WB %s id=%s источником %s",
+            export_name, key, name, warehouse_id, by,
+        )
         return (await self.run_pass("manual")).as_dict()
 
     async def confirm_reset(self) -> dict:
@@ -891,9 +1154,71 @@ class SyncService:
         signature = gate.get("signature")
         if not signature:
             return {"error": "Нет сценария, который ждёт подтверждения", "status": self.state.get("gate")}
-        self.store.kv_set("reset_confirmed", {"signature": signature, "at": now_iso(), "by": "ui"})
+        self.store.kv_set(
+            "reset_confirmed",
+            {"signature": signature, "at": now_iso(), "by": "ui", "warehouse_id": gate.get("warehouse_id")},
+        )
         self.log.warning("RESET_CONFIRMED оператором подпись=%s", signature)
         return (await self.run_pass("manual")).as_dict()
+
+    async def build_supply(self, create: bool = False) -> dict:
+        """Сборка заданий по маркированным товарам в поставку (Честный знак).
+
+        По умолчанию поставку в WB НЕ создаёт: возвращает план и лист ожидания. При create=True
+        сначала делается read-only проверка доступности маршрутов поставок — на учебном стенде
+        их нет (`/api/v3/supplies` разрешает только POST, а `/api/v3/supplies/{id}` и его
+        подмаршруты отдают 404), поэтому запись честно блокируется и фиксируется в отчёте.
+        """
+        async with self.lock:
+            snap = read_csv_file(self.s.stocks_csv_path, self.s.max_amount)
+            if not snap.usable:
+                return {"error": snap.error or "Выгрузка пуста: строить план поставки не по чему", "counters": {}}
+            catalog = await self.ensure_catalog()
+            targets, _warehouses, unresolved, message = await self.resolve_warehouses(snap)
+            if not targets or unresolved:
+                return {"error": message, "unresolved": unresolved, "counters": {}}
+            plan = build_supply_plan(self.s, catalog, snap, targets)
+            if create and plan.assignments:
+                routes = await self.client.probe_supply_routes()
+                if not routes.get("can_create") or not routes.get("can_set_codes"):
+                    plan.dry_run = True
+                    plan.issues.append(
+                        Issue(
+                            "MARKING_SUPPLY_NOT_CREATED",
+                            "Методы поставок недоступны в этом контуре, поставка не создавалась: "
+                            f"{routes}. План отдан на чтение.",
+                        )
+                    )
+                else:
+                    plan.supply_id = await self._create_supply(plan)
+                    plan.dry_run = False
+            elif create:
+                plan.dry_run = True
+                plan.issues.append(
+                    Issue("MARKING_SUPPLY_NOT_CREATED", "Создавать нечего: заданий с полным покрытием кодами нет")
+                )
+            self.state["supply_plan"] = plan.as_dict()
+            return plan.as_dict()
+
+    async def _create_supply(self, plan) -> str:
+        """Создаёт поставку, закладывает товары и передаёт коды маркировки (боевой контур)."""
+        supply_id = ""
+        by_warehouse: dict[int, list] = {}
+        for a in plan.assignments:
+            by_warehouse.setdefault(int(a.warehouse_id), []).append(a)
+        for wh_id, items in by_warehouse.items():
+            codes = [code for a in items for code in a.codes]
+            created = await self.client.create_supply(wh_id, codes=codes)
+            supply_id = supply_id or created
+            wares = [{"scId": int(a.chrt_id), "assignId": a.assignement_id} for a in items if a.assignement_id]
+            if wares:
+                await self.client.add_supply_wares(supply_id, wares)
+            await self.client.set_supply_codes(supply_id, items)
+            self.log.info(
+                "SUPPLY_CREATED id=%s склад=%s заданий=%d кодов=%d",
+                supply_id, wh_id, len(items), len(codes),
+            )
+        return supply_id
 
 
 class Scheduler:

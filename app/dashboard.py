@@ -43,6 +43,19 @@ ISSUE_LABELS = {
     "STOCKS_READ_FAILED": "не удалось прочитать остатки WB",
     "CATALOG_FROM_CACHE": "карточки из кэша",
     "DECODE_REPLACED": "проблемы декодирования файла",
+    "WAREHOUSE_EMPTY": "в строке нет названия склада → её некуда отнести",
+    "WAREHOUSE_UNKNOWN": "имя склада из выгрузки не сопоставлено со складом WB",
+    "WAREHOUSE_COLUMN": "колонка «склад» найдена, остатки разложены по складам",
+    "MARKING_NO_CODES": "маркированное задание без кодов Честного знака → в поставку не идёт",
+    "MARKING_SHORTAGE": "кодов маркировки меньше, чем единиц в задании → в поставку не идёт",
+    "MARKING_CODE_INVALID": "код маркировки не разбирается (GS1)",
+    "MARKING_CODE_SUSPECT": "код маркировки принят, но выгрузку ЧЗ стоит проверить",
+    "MARKING_CODE_DUPLICATE": "дубликат кода маркировки: закрепить дважды нельзя",
+    "MARKING_CODE_UNUSED": "код маркировки без задания → остаётся в Честном знаке",
+    "MARKING_ZERO_QTY": "остаток 0: задание не формируется",
+    "MARKING_SUPPLY_PLANNED": "задание включено в план поставки",
+    "MARKING_NOT_REQUIRED": "маркированных товаров нет: собирать нечего",
+    "MARKING_SUPPLY_NOT_CREATED": "поставка не создавалась (нет полного покрытия кодами или контур не умеет)",
 }
 
 CSS = """
@@ -109,36 +122,71 @@ def pretty(value) -> str:
 
 
 def _gate(snap: dict) -> str:
-    """Баннер «сервис остановился и ждёт подтверждения» — с кнопками выбора склада/обнуления."""
+    """Баннер «сервис остановился и ждёт подтверждения» — с кнопками выбора/привязки склада и обнуления."""
     gate = snap.get("gate") or {}
     if not gate:
         return ""
     if gate.get("type") == "awaiting_warehouse_confirmation":
+        warehouses = gate.get("warehouses") or []
         buttons = "".join(
             '<form method="post" action="/actions/warehouse">'
             '<button type="submit" name="warehouse_id" value="{wid}">'
             "Подтвердить «{name}» (id={wid}, офис {office})</button></form>".format(
                 wid=esc(w.get("id")), name=esc(w.get("name")), office=esc(w.get("office_id"))
             )
-            for w in gate.get("warehouses") or []
+            for w in warehouses
         )
-        hint = "Можно и без страницы: задайте WB_WAREHOUSE_ID в .env и перезапустите, либо запустите с --warehouse-id N."
+        # Колонка «склад» в выгрузке могла назвать склад так, что сопоставление по имени не
+        # сработало: даём оператору связать имя со складом WB прямо отсюда, одним кликом.
+        unresolved = gate.get("unresolved") or []
+        links = ""
+        if unresolved:
+            rows = ""
+            for name in unresolved:
+                options = "".join(
+                    '<option value="{wid}">{name} (id={wid})</option>'.format(
+                        wid=esc(w.get("id")), name=esc(w.get("name"))
+                    )
+                    for w in warehouses
+                )
+                rows += (
+                    "<tr><td class=mono>{name}</td><td><select name=\"warehouse_id\">{opts}</select>"
+                    '<input type="hidden" name="export_name" value="{raw}">'
+                    '<button type="submit">Привязать и прогнать</button></td></tr>'
+                ).format(
+                    name=esc(name or "(пустое название)"),
+                    raw=esc(name),
+                    opts=options,
+                )
+            links = (
+                "<h2 style=\"margin-top:12px\">Имена складов из выгрузки не сопоставлены</h2>"
+                "<table><tr><th>имя в выгрузке (колонка «склад»)</th><th>склад WB</th></tr>"
+                "{rows}</table><p class=muted>Каждая строка — форма <code>/actions/warehouse-link</code>. "
+                "То же самое настройкой: <code>WAREHOUSE_MAP=Люберцы=780531</code> в .env.</p>"
+            ).format(rows="".join(f'<form method="post" action="/actions/warehouse-link">{r}</form>' for r in rows))
+        hint = (
+            "Можно и без страницы: задайте WB_WAREHOUSE_ID или WAREHOUSE_MAP в .env и перезапустите, "
+            "либо запустите с --warehouse-id N / --warehouse-map \"Люберцы=780531\"."
+        )
         return (
-            '<div class="card banner"><h2>Нужно подтверждение: на аккаунте несколько складов</h2>'
-            "<p>{msg}</p>{btn}<p class=\"muted\">{hint}</p></div>".format(
-                msg=esc(gate.get("message")), btn=buttons, hint=hint
+            '<div class="card banner"><h2>Нужно подтверждение: склады выгрузки не сопоставлены с WB</h2>'
+            "<p>{msg}</p>{btn}{links}<p class=\"muted\">{hint}</p></div>".format(
+                msg=esc(gate.get("message")), btn=buttons, links=links, hint=hint
             )
         )
     hint = (
         "Можно и без страницы: python -m app.main --once --confirm-reset "
         "или AUTO_CONFIRM_RESET=true в .env (тогда обнуление выполняется без остановки)."
     )
+    where = gate.get("warehouse_name") or ""
     return (
-        '<div class="card banner"><h2>Нужно подтверждение: выгрузка недоступна или резко усохла</h2>'
+        '<div class="card banner"><h2>Нужно подтверждение: выгрузка недоступна или резко усохла{where}</h2>'
         "<p>{msg}</p>"
         '<form method="post" action="/actions/confirm-reset">'
         '<button type="submit">Подтвердить обнуление склада</button></form>'
-        '<p class="muted">{hint}</p></div>'.format(msg=esc(gate.get("message")), hint=hint)
+        '<p class="muted">{hint}</p></div>'.format(
+            where=(" — " + esc(where)) if where else "", msg=esc(gate.get("message")), hint=hint
+        )
     )
 
 
@@ -151,6 +199,10 @@ def _summary(snap: dict) -> str:
     status = rep.get("status") or run.get("status") or "прохода ещё не было"
     finished = rep.get("finished_at") or run.get("finished_at") or "—"
     duration = rep.get("duration_ms") or run.get("duration_ms")
+    by_wh = c.get("by_warehouse") or {}
+    wh_names = ", ".join(
+        f"{(w.get('warehouse_name') or '?')}[{w.get('export_warehouse') or '—'}]" for w in by_wh.values()
+    ) or ((snap.get("warehouse_confirmed") or {}).get("name") or "не выбран")
     cards = "".join(
         [
             kpi("Последний проход", finished, f"старт: {rep.get('started_at') or '—'}"),
@@ -160,12 +212,33 @@ def _summary(snap: dict) -> str:
             kpi("Не прошло", c.get("failed", run.get("failed")), "уходит в повторную очередь"),
             kpi("В очереди повторов", stats.get("pending"), "ждут своего прохода"),
             kpi("Размеров в WB", c.get("catalog", stats.get("catalog_count")), f"карточек: {c.get('catalog_cards', '—')}"),
-            kpi("Строк в выгрузке", c.get("csv_rows"), f"уникальных баркодов: {c.get('csv_items', '—')}"),
+            kpi("Строк в выгрузке", c.get("csv_rows"), f"позиций (склад+баркод): {c.get('csv_positions', '—')}"),
             kpi("Запросов WB за проход", c.get("requests", "—"), f"ретраев: {c.get('retries', '—')}"),
-            kpi("Склад", c.get("warehouse_id") or (snap.get("warehouse_confirmed") or {}).get("id") or "—",
-                (snap.get("warehouse_confirmed") or {}).get("name") or "не выбран"),
+            kpi("Склады прохода", len(by_wh) or (1 if c.get("warehouse_id") else 0), wh_names),
         ]
     )
+    per_warehouse = ""
+    if by_wh:
+        rows = "".join(
+            "<tr><td class=num>{wid}</td><td>{name}</td><td class=mono>{exp}</td><td>{mode}</td>"
+            "<td class=num>{read}</td><td class=num>{plan}</td><td class=num>{upd}</td>"
+            "<td class=num>{unch}</td><td class=num>{failed}</td><td class=num>{pend}</td></tr>".format(
+                wid=esc(w.get("warehouse_id")), name=esc(w.get("warehouse_name")),
+                exp=esc(w.get("export_warehouse") or "(колонки склада нет)"), mode=esc(w.get("mode")),
+                read=esc(w.get("stocks_read")), plan=esc(w.get("planned")), upd=esc(w.get("updated")),
+                unch=esc((w.get("unchanged", 0) or 0) + (w.get("absent_zero", 0) or 0)),
+                failed=esc(w.get("failed")), pend=esc(w.get("pending_left")),
+            )
+            for w in by_wh.values()
+        )
+        per_warehouse = (
+            '<div class="card"><h2>Разбивка по складам</h2>'
+            "<table><tr><th>id склада WB</th><th>название в WB</th><th>имя в выгрузке</th><th>режим</th>"
+            "<th>прочитано остатков</th><th>отправлено</th><th>обновлено</th><th>без изменений</th>"
+            "<th>не прошло</th><th>в очереди</th></tr>{rows}</table>"
+            "<p class=muted>Остатки одного баркода на разных складах — это разные значения: "
+            "дельта, очередь повторов и снимок хранятся отдельно по каждому складу.</p></div>"
+        ).format(rows=rows)
     running = "" if status == "running" else ('<span class="pill info">идёт проход</span>' if snap.get("running") else "")
     return (
         '<div class="card"><div class="row"><h2>Сводка</h2>{badge}{running}'
@@ -174,7 +247,108 @@ def _summary(snap: dict) -> str:
         '<form method="post" action="/actions/run-full">'
         '<button type="submit" class="secondary">Прогнать полный сверочный проход</button></form></div>'
         '<div class="grid">{cards}</div></div>'
-    ).format(badge=badge(status), running=running, next=esc(snap.get("next_run_at") or "—"), cards=cards)
+    ).format(badge=badge(status), running=running, next=esc(snap.get("next_run_at") or "—"), cards=cards) + per_warehouse
+
+
+def _marking(snap: dict) -> str:
+    """Блок «Маркировка Честного знака»: план поставки и лист ожидания по недостающим кодам."""
+    plan = snap.get("supply_plan") or {}
+    if not plan:
+        return (
+            '<div class="card"><h2>Маркировка (Честный знак)</h2>'
+            '<p class="muted">Маркированных товаров нет (MARKED_VENDOR_CODES пуст и карточки WB не '
+            "требуют КИЗ), либо проход ещё не выполнялся. Поставка не собиралась.</p></div>"
+        )
+    c = plan.get("counters") or {}
+    if plan.get("error"):
+        return (
+            '<div class="card"><h2>Маркировка (Честный знак)</h2>'
+            '<p><span class="pill bad">поставка не собрана</span></p><p>{msg}</p></div>'.format(
+                msg=esc(plan["error"])
+            )
+        )
+    pills = (
+        '<span class="pill {cls}">{text}</span> '
+    ).format(
+        cls="good" if c.get("assignments") else "warn",
+        text=(
+            f"в поставку: {c.get('assignments')} заданий / {c.get('units')} единиц / "
+            f"{c.get('codes_reserved')} кодов"
+        ),
+    ) + (
+        f'<span class="pill {"warn" if c.get("waiting") else "good"}">лист ожидания: '
+        f"{c.get('waiting')} заданий / {c.get('waiting_units')} единиц / не хватает {c.get('codes_missing')} кодов</span> "
+        f'<span class="pill info">кодов без заданий: {c.get("unused_codes")}</span> '
+        f'<span class="pill {"hold" if plan.get("dry_run") else "good"}">'
+        f"{'поставка не создавалась (план)' if plan.get('dry_run') else 'поставка создана: ' + esc(plan.get('supply_id'))}</span>"
+    )
+    rows = ""
+    for a in (plan.get("assignments") or [])[:50]:
+        rows += (
+            "<tr><td class=num>{wid}</td><td>{wname}</td><td class=mono>{exp}</td><td class=num>{cid}</td>"
+            "<td class=mono>{vc}</td><td class=mono>{bc}</td><td class=num>{q}</td><td class=num>{kc}</td></tr>"
+        ).format(
+            wid=esc(a.get("warehouse_id")), wname=esc(a.get("warehouse_name")), exp=esc(a.get("export_warehouse")),
+            cid=esc(a.get("chrt_id")), vc=esc(a.get("vendor_code")), bc=esc(a.get("barcode")),
+            q=esc(a.get("qty")), kc=esc(a.get("codes_count")),
+        )
+    wait_rows = ""
+    for w in (plan.get("waiting") or [])[:50]:
+        wait_rows += (
+            "<tr><td class=num>{wid}</td><td>{wname}</td><td class=num>{cid}</td><td class=mono>{vc}</td>"
+            "<td class=mono>{bc}</td><td class=num>{q}</td><td class=num>{have}</td><td class=num>{miss}</td>"
+            "<td>{reason}</td></tr>"
+        ).format(
+            wid=esc(w.get("warehouse_id")), wname=esc(w.get("warehouse_name")), cid=esc(w.get("chrt_id")),
+            vc=esc(w.get("vendor_code")), bc=esc(w.get("barcode")), q=esc(w.get("qty")),
+            have=esc(w.get("codes_available")), miss=esc(w.get("codes_missing")), reason=esc(w.get("reason")),
+        )
+    unused = ""
+    for code in (plan.get("unused_codes") or [])[:20]:
+        unused += (
+            "<tr><td class=num>{ln}</td><td class=mono>{bc}</td><td class=mono>{gtin}</td>"
+            "<td class=mono>{ser}</td><td class=mono>{ctl}</td></tr>"
+        ).format(
+            ln=esc(code.get("line_no")), bc=esc(code.get("barcode")), gtin=esc(code.get("gtin")),
+            ser=esc(code.get("serial")), ctl=esc(code.get("control")),
+        )
+    table_assigned = (
+        "<h2 style=\"margin-top:12px\">Что поедет</h2>"
+        "<table><tr><th>склад WB</th><th>название</th><th>имя в выгрузке</th><th>chrtId</th><th>артикул</th>"
+        "<th>баркод</th><th>единиц</th><th>кодов</th></tr>{rows}</table>".format(rows=rows)
+        if rows
+        else ""
+    )
+    table_wait = (
+        "<h2 style=\"margin-top:12px\">Лист ожидания (кодов на все единицы не хватает)</h2>"
+        "<table><tr><th>склад WB</th><th>название</th><th>chrtId</th><th>артикул</th><th>баркод</th>"
+        "<th>единиц</th><th>кодов есть</th><th>не хватает</th><th>почему не едет</th></tr>{rows}</table>".format(
+            rows=wait_rows
+        )
+        if wait_rows
+        else ""
+    )
+    table_unused = (
+        "<h2 style=\"margin-top:12px\">Коды без заданий</h2>"
+        "<table><tr><th>строка файла</th><th>баркод (GTIN без нуля)</th><th>GTIN</th><th>серийный номер</th>"
+        "<th>остаточный контроль (AI 93)</th></tr>{rows}</table>".format(rows=unused)
+        if unused
+        else ""
+    )
+    return (
+        '<div class="card"><h2>Маркировка (Честный знак)</h2>{pills}'
+        "<p class=muted>Артикулы: <code>{vc}</code>; файл кодов: <code>{path}</code>; "
+        "годных кодов в файле: {total}. Задание попадает в поставку только когда кодов хватает "
+        "на все его единицы: без кода задание не уедет, а частично покрытое задание заняло бы "
+        "чужие коды.</p>{t1}{t2}{t3}"
+        '<form method="post" action="/actions/supply" style="margin-top:8px">'
+        '<button type="submit" class="secondary">Пересобрать план поставки</button></form>'
+        "</div>"
+    ).format(
+        pills=pills, vc=esc(", ".join(plan.get("marked_vendor_codes") or []) or "—"),
+        path=esc(plan.get("codes_path")), total=esc((plan.get("ledger") or {}).get("valid")),
+        t1=table_assigned, t2=table_wait, t3=table_unused,
+    )
 
 
 def _issues(snap: dict) -> str:
@@ -326,6 +500,8 @@ def _details(snap: dict) -> str:
         )
         for host, val in (client.get("limits") or {}).items()
     )
+    confirmed = snap.get("warehouses_confirmed") or {}
+    links = snap.get("warehouse_links") or {}
     misc = "".join(
         "<tr><td>{k}</td><td class=num>{v}</td></tr>".format(k=esc(k), v=esc(v))
         for k, v in {
@@ -336,21 +512,48 @@ def _details(snap: dict) -> str:
             "время ожидания лимитов, мс": round(client.get("wait_ms", 0)),
             "карточек в кэше": (snap.get("store_stats") or {}).get("catalog_count"),
             "каталог обновлён": (snap.get("store_stats") or {}).get("catalog_fetched_at"),
+            "маркированных размеров в каталоге": (snap.get("last_report") or {}).get("counters", {}).get("catalog_marked"),
             "снимок остатков, позиций": (snap.get("store_stats") or {}).get("snapshot_count"),
-            "подтверждённый склад": (snap.get("warehouse_confirmed") or {}).get("id"),
+            "складов подтверждено": len(confirmed),
+            "привязок «склад выгрузки → WB»": len(links),
             "подтверждение обнуления": (snap.get("reset_confirmed") or {}).get("signature"),
         }.items()
     )
-    raw = pretty({k: snap.get(k) for k in ("gate", "warehouse_confirmed", "reset_confirmed", "last_report")})
+    wh_tables = ""
+    if confirmed or links:
+        rows = "".join(
+            "<tr><td class=num>{wid}</td><td>{name}</td><td>{by}</td><td>{at}</td></tr>".format(
+                wid=esc(wid), name=esc(rec.get("name")), by=esc(rec.get("by")), at=esc(rec.get("at"))
+            )
+            for wid, rec in confirmed.items()
+        )
+        link_rows = "".join(
+            "<tr><td class=mono>{key}</td><td class=num>{wid}</td></tr>".format(key=esc(k), wid=esc(v))
+            for k, v in links.items()
+        )
+        wh_tables = (
+            "<details><summary>Склады: подтверждённые и привязки имён выгрузки</summary>"
+            "<table><tr><th>warehouseId</th><th>название в WB</th><th>кем подтверждён</th><th>когда</th></tr>"
+            "{rows}</table>"
+            "<table><tr><th>имя склада в выгрузке (нормализовано)</th><th>warehouseId</th></tr>"
+            "{links}</table></details>"
+        ).format(rows=rows, links=link_rows)
+    raw = pretty(
+        {
+            k: snap.get(k)
+            for k in ("gate", "warehouse_confirmed", "warehouses_confirmed", "warehouse_links",
+                      "reset_confirmed", "supply_plan", "last_report")
+        }
+    )
     return (
         '<div class="card"><h2>Настройки, метрики и сырой отчёт</h2>'
         "<div class=row><table><tr><th>метрика</th><th>значение</th></tr>{misc}</table>"
         "<table><tr><th>хост</th><th>rps</th><th>токенов</th><th>на паузе</th></tr>{lim}</table></div>"
-        "<details><summary>Все настройки</summary><table>{cfg}</table></details>"
+        "{wh}{cfg_block}"
         "<details><summary>Сырой отчёт последнего прохода (JSON)</summary><pre>{raw}</pre></details>"
         '<p class="muted">Полные тела всех запросов и ответов WB: <code>logs/wb_http.jsonl</code> '
         "(Authorization маскируется). Человекочитаемый лог: <code>logs/service.log</code>.</p></div>"
-    ).format(misc=misc, lim=limits, cfg=cfg, raw=raw)
+    ).format(misc=misc, lim=limits, cfg_block=f"<details><summary>Все настройки</summary><table>{cfg}</table></details>", raw=raw, wh=wh_tables)
 
 
 def render_dashboard(snap: dict) -> str:
@@ -377,7 +580,9 @@ def render_dashboard(snap: dict) -> str:
         ct=esc(settings.get("content_api_url")),
         cm=esc(settings.get("common_api_url")),
     )
-    body = "".join([title, _gate(snap), _summary(snap), _failures(snap), _issues(snap), _history(snap), _details(snap)])
+    body = "".join(
+        [title, _gate(snap), _summary(snap), _marking(snap), _failures(snap), _issues(snap), _history(snap), _details(snap)]
+    )
     return body + "</div></body></html>"
 
 

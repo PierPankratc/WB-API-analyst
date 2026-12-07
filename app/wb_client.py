@@ -363,6 +363,162 @@ class WBClient:
                 return
             cursor = {"limit": page_size, "updatedAt": nxt.get("updatedAt"), "nmID": nm_id}
 
+    # ---------------- поставки (ВРК) и коды маркировки ----------------
+    async def probe(self, method: str, url: str, payload=None, op: str = "supply.probe") -> dict:
+        """Один запрос БЕЗ ретраев и БЕЗ исключений: для проверки доступности маршрутов.
+
+        Возвращает {status, allow, detail}. Сетевой сбой превращается в {"status": None}:
+        зонд не должен уронить проход и не должен ничего изменить в WB.
+        """
+        limiter = self._limiter("marketplace")
+        self.stats["wait_ms"] += await limiter.acquire()
+        self.stats["requests"] += 1
+        started = time.monotonic()
+        if self.audit:
+            self.audit.request(op=op, method=method, url=url, headers=dict(self.http.headers),
+                               payload=payload, attempt=1, attempts_total=1)
+        try:
+            resp = await self.http.request(method, url, json=payload)
+        except (httpx.TimeoutException, httpx.TransportError) as exc:
+            if self.audit:
+                self.audit.response(op=op, method=method, url=url, status=0, headers={}, body="",
+                                    elapsed_ms=round((time.monotonic() - started) * 1000, 1),
+                                    attempt=1, attempts_total=1, error=exc)
+            self.stats["errors"] += 1
+            return {"status": None, "allow": "", "detail": f"{type(exc).__name__}: {exc}"}
+        body = resp.text or ""
+        detail = ""
+        try:
+            parsed = json.loads(body)
+            if isinstance(parsed, dict):
+                detail = str(parsed.get("detail") or parsed.get("message") or "")
+        except ValueError:
+            pass
+        if self.audit:
+            self.audit.response(op=op, method=method, url=url, status=resp.status_code,
+                                headers=dict(resp.headers), body=body,
+                                elapsed_ms=round((time.monotonic() - started) * 1000, 1),
+                                attempt=1, attempts_total=1)
+        return {"status": resp.status_code, "allow": resp.headers.get("allow", ""), "detail": detail}
+
+    @staticmethod
+    def _route_exists(res: dict) -> bool:
+        """Маршрут существует, если WB ответил не «path not found».
+
+        404 с detail="path not found" — маршрута у шлюза нет вовсе; 404 с любым другим текстом
+        («поставка не найдена») — маршрут рабочий, ему не хватает данных.
+        """
+        status = res.get("status")
+        if status is None:
+            return False
+        if status == 404:
+            return "path not found" not in str(res.get("detail") or "").lower()
+        return True
+
+    async def probe_supply_routes(self) -> dict:
+        """Read-only зонд: умеет ли этот контур поставки и передачу кодов маркировки.
+
+        Проверено вручную на учебном стенде *.essentq.ru: `/api/v3/supplies` отвечает 405 с
+        `Allow: POST` (только создание), а `/api/v3/supplies/{id}`, `.../assignements`,
+        `.../wares`, `.../exemplars` — 404 «path not found». Зонд использует только GET и
+        OPTIONS, поэтому ничего не создаёт и не меняет.
+        """
+        base = self.s.marketplace_url("/api/v3/supplies")
+        probes = {
+            "supplies_root": await self.probe("GET", base),
+            "supply_get": await self.probe("GET", base + "/0"),
+            "assignements_get": await self.probe("GET", base + "/0/assignements?page=0&limit=1"),
+            "wares_get": await self.probe("GET", base + "/0/wares?page=0&limit=1"),
+            "exemplars_options": await self.probe("OPTIONS", base + "/0/exemplars"),
+        }
+        allow = str(probes["supplies_root"].get("allow") or "").upper()
+        return {
+            "can_create": "POST" in allow,
+            "can_read_supply": self._route_exists(probes["supply_get"]),
+            "can_read_assignements": self._route_exists(probes["assignements_get"]),
+            "can_add_wares": self._route_exists(probes["wares_get"]),
+            "can_set_codes": self._route_exists(probes["exemplars_options"]),
+            "probes": probes,
+        }
+
+    async def create_supply(self, warehouse_id: int, codes: list[str] | None = None, complete: bool = True) -> str:
+        """POST /api/v3/supplies — создать поставку (ВРК) со склада FBS.
+
+        Тело по контракту WB: {"targets": [{"warehouseId": N, "codes": [...]}], "isComplete": bool},
+        где codes — коды маркировки единиц товара. Возвращает id поставки.
+        """
+        _, data, _ = await self.request_json(
+            "POST",
+            self.s.marketplace_url("/api/v3/supplies"),
+            payload={
+                "targets": [{"warehouseId": int(warehouse_id), "codes": list(codes or [])}],
+                "isComplete": bool(complete),
+            },
+            kind="marketplace",
+            op="supply.create",
+        )
+        return str((data or {}).get("id") or "")
+
+    async def get_supply(self, supply_id: str) -> dict:
+        """GET /api/v3/supplies/{supplyId} — сведения о поставке (состав, статус, задания)."""
+        _, data, _ = await self.request_json(
+            "GET", self.s.marketplace_url(f"/api/v3/supplies/{supply_id}"),
+            kind="marketplace", op="supply.read",
+        )
+        return data if isinstance(data, dict) else {"raw": data}
+
+    async def list_assignements(self, supply_id: str, page: int = 0, limit: int = 100) -> list[dict]:
+        """GET /api/v3/supplies/{supplyId}/assignements — задания поставки.
+
+        Именно в задании живут qty (сколько единиц), kinmuQty (сколько нужно кодов маркировки)
+        и kinmuBar (уже закреплённые коды) — по ним сверяется наш план с тем, что принял WB.
+        """
+        _, data, _ = await self.request_json(
+            "GET",
+            self.s.marketplace_url(f"/api/v3/supplies/{supply_id}/assignements?page={page}&limit={limit}"),
+            kind="marketplace", op="supply.assignements",
+        )
+        if isinstance(data, dict):
+            return data.get("assignements") or data.get("result") or []
+        return data or []
+
+    async def add_supply_wares(self, supply_id: str, wares: list[dict]) -> None:
+        """POST /api/v3/supplies/{supplyId}/wares — заложить товары в поставку.
+
+        wares: [{"scId": <chrtId размера>, "assignId": <id задания>}].
+        """
+        await self.request_json(
+            "POST", self.s.marketplace_url(f"/api/v3/supplies/{supply_id}/wares"),
+            payload={"wares": list(wares)}, kind="marketplace", op="supply.wares",
+        )
+
+    async def set_supply_codes(self, supply_id: str, assignments: list) -> None:
+        """POST /api/v3/supplies/{supplyId}/exemplars — передать коды маркировки по единицам.
+
+        assignments — список app.marking.SupplyAssignment. Тело:
+        {"exemplars": [{"scId": <chrtId>, "bars": [{"codeId": "<код GS1>", "barcode": "<баркод>"}]}]}.
+        Все имена полей собраны в одном месте: если боевой контур потребует другого, правка здесь.
+        """
+        exemplars = [
+            {
+                "scId": int(a.chrt_id),
+                "bars": [{"codeId": code, "barcode": a.barcode} for code in a.codes],
+            }
+            for a in assignments
+        ]
+        await self.request_json(
+            "POST", self.s.marketplace_url(f"/api/v3/supplies/{supply_id}/exemplars"),
+            payload={"exemplars": exemplars}, kind="marketplace", op="supply.codes",
+        )
+
+    async def cancel_supply(self, supply_id: str) -> dict:
+        """DELETE /api/v3/supplies/{supplyId} — отменить поставку (откат частично сделанного)."""
+        _, data, _ = await self.request_json(
+            "DELETE", self.s.marketplace_url(f"/api/v3/supplies/{supply_id}"),
+            kind="marketplace", op="supply.cancel",
+        )
+        return data if isinstance(data, dict) else {"raw": data}
+
     def rate_snapshot(self) -> dict:
         """Состояние лимитеров и счётчиков — для страницы мониторинга."""
         return {

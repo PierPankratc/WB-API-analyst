@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -19,6 +20,7 @@ DEFAULTS: dict[str, str] = {
     "WB_MARKETPLACE_API_URL": "https://marketplace-api.essentq.ru",
     "WB_COMMON_API_URL": "https://common-api.essentq.ru",
     "WB_WAREHOUSE_ID": "",
+    "WAREHOUSE_MAP": "",
     "STOCKS_CSV_PATH": "data/stocks.csv",
     "FILE_STABILITY_DELAY": "1.5",
     "SYNC_INTERVAL_SECONDS": "60",
@@ -28,6 +30,15 @@ DEFAULTS: dict[str, str] = {
     "CATALOG_TTL_SECONDS": "3600",
     "WB_ISOLATE_ERRORS": "true",
     "CONFLICT_POLICY": "zero",
+    # --- Маркированные товары (Честный знак) ---
+    # Список артикулов (vendorCode) WB, которые стали маркированными: на каждую единицу
+    # задания поставки нужен отдельный код маркировки. Пусто = маркировки нет ни у чего.
+    "MARKED_VENDOR_CODES": "",
+    # Файл выгруженных из Честного знака кодов маркировки (по одному коду в строке)
+    "MARKING_CODES_PATH": "data/marking_codes.txt",
+    # Создавать ли поставку в WB. false = только план и лист ожидания (ничего не пишем),
+    # true = реально создать поставку, заложить товары и передать коды маркировки.
+    "SUPPLY_CREATE": "false",
     "RESET_GUARD_RATIO": "0.5",
     "REQUIRE_CONFIRMATION": "true",
     "AUTO_CONFIRM_RESET": "true",
@@ -58,6 +69,7 @@ CLI_KEYS: dict[str, str] = {
     "WB_MARKETPLACE_API_URL": "marketplace_api_url",
     "WB_COMMON_API_URL": "common_api_url",
     "WB_WAREHOUSE_ID": "warehouse_id",
+    "WAREHOUSE_MAP": "warehouse_map",
     "STOCKS_CSV_PATH": "csv",
     "FILE_STABILITY_DELAY": "file_stability_delay",
     "SYNC_INTERVAL_SECONDS": "interval",
@@ -67,6 +79,9 @@ CLI_KEYS: dict[str, str] = {
     "CATALOG_TTL_SECONDS": "catalog_ttl",
     "WB_ISOLATE_ERRORS": "isolate_errors",
     "CONFLICT_POLICY": "conflict_policy",
+    "MARKED_VENDOR_CODES": "marked_codes",
+    "MARKING_CODES_PATH": "marking_codes",
+    "SUPPLY_CREATE": "create_supply",
     "RESET_GUARD_RATIO": "reset_guard_ratio",
     "REQUIRE_CONFIRMATION": "require_confirmation",
     "AUTO_CONFIRM_RESET": "confirm_reset",
@@ -135,6 +150,46 @@ def _abs_path(value, base: Path = BASE_DIR) -> Path:
     return p if p.is_absolute() else (base / p)
 
 
+def normalize_warehouse_name(name) -> str:
+    """Ключ сопоставления склада: «Склад Люберцы» и «Люберцы» -> «люберцы».
+
+    Одно и то же место хранения складская программа и кабинет WB называют по-разному
+    («Основной» в выгрузке, «Основной склад» в кабинете), поэтому сравниваем имена по
+    значимым словам: регистр, «ё»/«е», пунктуация и служебные слова отброшены.
+    """
+    s = str(name or "").casefold().replace("ё", "е")
+    s = re.sub(r"[^\w\s]", " ", s, flags=re.UNICODE)
+    stop = {"склад", "warehouse", "fbs", "офис", "office", "собственный", "свой", "мл", "№"}
+    return " ".join(t for t in s.split() if t and t not in stop)
+
+
+def split_list(value) -> list[str]:
+    """Настройки-списки: «TS-0011,TS-0368» -> ['TS-0011', 'TS-0368'] (пустые отброшены)."""
+    return [p.strip() for p in re.split(r"[,;|]", str(value or "")) if p.strip()]
+
+
+def parse_warehouse_map(value) -> dict[str, int]:
+    """«Основной=895977;Люберцы=780531» -> {'основной': 895977, 'люберцы': 780531}.
+
+    Ключи нормализуются тем же алгоритмом, что и имена складов WB, поэтому в настройке
+    можно писать и короткое имя из выгрузки, и полное имя из кабинета.
+    """
+    out: dict[str, int] = {}
+    for part in re.split(r"[;,\n]", str(value or "")):
+        part = part.strip()
+        if not part or "=" not in part:
+            continue
+        name, _, wid = part.partition("=")
+        try:
+            wid_i = int(wid.strip())
+        except ValueError:
+            continue
+        key = normalize_warehouse_name(name)
+        if key:
+            out[key] = wid_i
+    return out
+
+
 @dataclass
 class Settings:
     """Все настройки сервиса одним объектом."""
@@ -145,6 +200,10 @@ class Settings:
     marketplace_api_url: str = DEFAULTS["WB_MARKETPLACE_API_URL"]
     common_api_url: str = DEFAULTS["WB_COMMON_API_URL"]
     warehouse_id: int | None = None
+    # Сопоставление «имя склада в выгрузке -> warehouseId в кабинете WB». Нужен, потому что
+    # складская программа называет склады короче кабинета («Люберцы» vs «Склад Люберцы»).
+    warehouse_map: dict[str, int] = field(default_factory=dict)
+    warehouse_map_raw: str = ""
 
     # --- Файл обмена ---
     stocks_csv_path: Path = BASE_DIR / "data" / "stocks.csv"
@@ -173,6 +232,15 @@ class Settings:
     #   min  - брать меньший остаток;
     #   max  - брать больший (рискованно: возможен оверселл).
     conflict_policy: str = "zero"
+
+    # --- Маркированные товары (Честный знак) ---
+    # Артикулы (vendorCode), у которых появилась маркировка: без кода маркировки на каждую
+    # единицу задания поставки не уедут. Пустой список = маркировки нет ни у одного товара.
+    marked_vendor_codes: list[str] = field(default_factory=list)
+    marking_codes_path: Path = BASE_DIR / "data" / "marking_codes.txt"
+    # false (по умолчанию) = поставку в WB не создаём, только план и лист ожидания.
+    # Включается осознанно: SUPPLY_CREATE=true или флаг --create-supply.
+    supply_create: bool = False
 
     # --- HTTP и лимиты ---
     http_timeout: float = 30.0
@@ -210,6 +278,15 @@ class Settings:
         """Первая попытка + max_retries ретраев (после них ошибка фиксируется)."""
         return 1 + max(0, self.max_retries)
 
+    @property
+    def marked_set(self) -> set[str]:
+        """Артикулы маркированных товаров в нижнем регистре: сравниваем без учёта регистра."""
+        return {str(c).strip().casefold() for c in self.marked_vendor_codes if str(c).strip()}
+
+    def is_marked(self, vendor_code: str) -> bool:
+        """True, если артикул требует код маркировки Честного знака на каждую единицу."""
+        return bool(vendor_code) and str(vendor_code).strip().casefold() in self.marked_set
+
     def marketplace_url(self, path: str) -> str:
         return self.marketplace_api_url.rstrip("/") + path
 
@@ -235,6 +312,15 @@ class Settings:
             problems.append("RESET_GUARD_RATIO должен быть в диапазоне 0..1")
         if self.conflict_policy not in ("zero", "min", "max"):
             problems.append(f"CONFLICT_POLICY должен быть zero|min|max (сейчас {self.conflict_policy!r})")
+        for part in re.split(r"[;,\n]", self.warehouse_map_raw or ""):
+            part = part.strip()
+            if not part:
+                continue
+            name, _, wid = part.partition("=")
+            if not name.strip() or not wid.strip().isdigit():
+                problems.append(f"WAREHOUSE_MAP: пара {part!r} не разбирается (нужно «ИмяСклада=warehouseId»)")
+        if self.supply_create and not self.marked_set:
+            problems.append("SUPPLY_CREATE=true, но MARKED_VENDOR_CODES пуст — собирать в поставку нечего")
         if self.max_requests_per_pass < 1:
             problems.append("WB_MAX_REQUESTS_PER_PASS должен быть >= 1")
         for url in (self.marketplace_api_url, self.content_api_url, self.common_api_url):
@@ -250,6 +336,7 @@ class Settings:
             "marketplace_api_url": self.marketplace_api_url,
             "common_api_url": self.common_api_url,
             "warehouse_id": self.warehouse_id,
+            "warehouse_map": self.warehouse_map,
             "stocks_csv_path": str(self.stocks_csv_path),
             "sync_interval": self.sync_interval,
             "batch_size": self.batch_size,
@@ -258,6 +345,9 @@ class Settings:
             "catalog_ttl": self.catalog_ttl,
             "isolate_errors": self.isolate_errors,
             "conflict_policy": self.conflict_policy,
+            "marked_vendor_codes": self.marked_vendor_codes,
+            "marking_codes_path": str(self.marking_codes_path),
+            "supply_create": self.supply_create,
             "reset_guard_ratio": self.reset_guard_ratio,
             "require_confirmation": self.require_confirmation,
             "auto_confirm_reset": self.auto_confirm_reset,
@@ -314,6 +404,8 @@ def load_settings(cli: dict | None = None, env_file: Path | str | None = None) -
         marketplace_api_url=as_str("WB_MARKETPLACE_API_URL"),
         common_api_url=as_str("WB_COMMON_API_URL"),
         warehouse_id=_to_int(wh_raw, 0) or None,
+        warehouse_map=parse_warehouse_map(as_str("WAREHOUSE_MAP")),
+        warehouse_map_raw=as_str("WAREHOUSE_MAP"),
         stocks_csv_path=_abs_path(as_str("STOCKS_CSV_PATH")),
         file_stability_delay=as_float("FILE_STABILITY_DELAY"),
         sync_interval=as_float("SYNC_INTERVAL_SECONDS"),
@@ -326,6 +418,9 @@ def load_settings(cli: dict | None = None, env_file: Path | str | None = None) -
         require_confirmation=as_bool("REQUIRE_CONFIRMATION"),
         auto_confirm_reset=as_bool("AUTO_CONFIRM_RESET"),
         conflict_policy=as_str("CONFLICT_POLICY").lower() or "zero",
+        marked_vendor_codes=split_list(as_str("MARKED_VENDOR_CODES")),
+        marking_codes_path=_abs_path(as_str("MARKING_CODES_PATH")),
+        supply_create=as_bool("SUPPLY_CREATE"),
         max_requests_per_pass=as_int("WB_MAX_REQUESTS_PER_PASS"),
         http_timeout=as_float("WB_HTTP_TIMEOUT"),
         connect_timeout=as_float("WB_CONNECT_TIMEOUT"),
