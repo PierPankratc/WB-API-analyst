@@ -29,7 +29,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .csv_parser import Issue, NO_WAREHOUSE, Snapshot, decode_bytes
+from .csv_parser import Issue, NO_WAREHOUSE, decode_bytes
 
 GS = "\u001d"  # разделитель групп GS1 (клавиатура — Ctrl+G), в файлах приходит байтом 0x1d
 AI_FIXED_LENGTH = {"00": 18, "01": 14, "02": 14}

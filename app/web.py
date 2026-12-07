@@ -112,9 +112,9 @@ def create_app(rt: Runtime) -> FastAPI:
         return {"count": len(rows), "items": rows}
 
     @app.get("/api/supply")
-    async def supply(create: bool = Query(False)) -> dict:
-        """План поставки по маркированным товарам (создание поставки — только явный create=1)."""
-        return await rt.service.build_supply(create=create)
+    async def supply() -> dict:
+        """План поставки маркированных товаров. GET никогда ничего не создаёт."""
+        return await rt.service.build_supply(create=False)
 
     @app.post("/api/run")
     async def run_now(full: bool = Query(False)) -> dict:

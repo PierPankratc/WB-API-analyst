@@ -49,7 +49,8 @@ async def test_empty_warehouse_is_not_treated_as_read_failure(settings, store, a
 
     first = await service.run_pass("test")
     assert first.status == STATUS_OK and sent_map(api) == {1001: 7}
-    assert store.load_snapshot().get(1001) == 7
+    assert store.snapshot_for(895977).get(1001) == 7
+    assert store.snapshot_for(780531) == {}, "снимок другого склада не должен заполняться"
 
     # Склад опустел: WB отвечает 200 с пустым списком. Снимок говорит «мы уже отправили 7»,
     # но реальность важнее — позицию обязано отправить снова.

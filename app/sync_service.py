@@ -976,6 +976,10 @@ class SyncService:
         wh_id = int(target.warehouse_id)
         # 6. Дельта: читаем остатки WB этого склада и шлём только расхождения
         current, read_ok, read_issue = await self.read_current(wh_id, list(plan.desired))
+        if read_issue:
+            # Сбой чтения обязан быть виден в отчёте и на странице: без него проход выглядит
+            # успешным, хотя дельта сверяется с локальным снимком, а не с реальностью склада.
+            report.issues.append(read_issue.as_dict())
         stocks_read = 0 if read_issue else len(current)
         # Пустой склад — это успешное чтение: сверяемся с пустотой, а не с локальным снимком.
         # Снимок подставляется только когда чтение реально упало (тогда в отчёт идёт

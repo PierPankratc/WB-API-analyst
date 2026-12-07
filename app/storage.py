@@ -74,11 +74,6 @@ CREATE INDEX IF NOT EXISTS idx_runs_started ON runs (started_at DESC);
 CREATE INDEX IF NOT EXISTS idx_pending_wh ON pending (warehouse_id);
 """
 
-# Прежнее определение очереди (один склад, chrtId как единственный ключ). Нужно для
-# распознавания старой базы при миграции: без склада в ключении позиции двух складов
-# затирала бы друг друга.
-PENDING_LEGACY_MARK = "chrt_id     INTEGER PRIMARY KEY"
-
 MAX_STORED_LIST = 400
 
 
